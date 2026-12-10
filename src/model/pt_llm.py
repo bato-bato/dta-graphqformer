@@ -34,7 +34,7 @@ class PromptTuningLLM(torch.nn.Module):
             "device_map": "auto",
             "revision": "main",
         }
-        if gpu_count > 0:
+        if gpu_count > 0 and getattr(args, 'max_memory', None):
             kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
         self.tokenizer = AutoTokenizer.from_pretrained(args.llm_model_path, use_fast=False, revision=kwargs["revision"])
         self.tokenizer.pad_token_id = 0
@@ -84,9 +84,10 @@ class PromptTuningLLM(torch.nn.Module):
         self.model = model
         print('Finish loading LLAMA!')
 
-        self.word_embedding = self.model.model.get_input_embeddings()
+        self.word_embedding = self.model.get_input_embeddings()
 
         # prompt tuning
+        init_prompt = init_prompt or 'Please answer the given question.'
         init_token_ids = self.tokenizer(init_prompt).input_ids
         num_text_tokens = len(init_token_ids)
         if num_text_tokens < num_virtual_tokens:
@@ -94,7 +95,10 @@ class PromptTuningLLM(torch.nn.Module):
             init_token_ids = init_token_ids * num_reps
         init_token_ids = init_token_ids[:num_virtual_tokens]
 
-        self.prompt = torch.nn.Parameter(self.word_embedding.weight[torch.LongTensor(init_token_ids)].detach().clone().to(torch.float32)).to(self.model.device)
+        self.prompt = torch.nn.Parameter(
+            self.word_embedding.weight[torch.LongTensor(init_token_ids).to(self.word_embedding.weight.device)]
+            .detach().clone().to(torch.float32)
+        )
 
     @property
     def device(self):
@@ -127,7 +131,7 @@ class PromptTuningLLM(torch.nn.Module):
         batch_inputs_embeds = []
         batch_attention_mask = []
         batch_label_input_ids = []
-        prompt_embeds = self.prompt.repeat(batch_size, 1)
+        prompt_embeds = self.prompt.to(device=self.model.device, dtype=self.word_embedding.weight.dtype)
         for i in range(batch_size):
             # Add bos & eos token
             label_input_ids = labels.input_ids[i][:self.max_new_tokens] + eos_tokens.input_ids
@@ -176,7 +180,7 @@ class PromptTuningLLM(torch.nn.Module):
         batch_size = len(samples['id'])
         batch_inputs_embeds = []
         batch_attention_mask = []
-        prompt_embeds = self.prompt.repeat(batch_size, 1).to(self.word_embedding.weight.dtype)
+        prompt_embeds = self.prompt.to(device=self.model.device, dtype=self.word_embedding.weight.dtype)
         for i in range(batch_size):
             # Add bos & eos token
             input_ids = descriptions.input_ids[i][:self.max_txt_len] + questions.input_ids[i] + eos_user_tokens.input_ids

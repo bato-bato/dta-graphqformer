@@ -31,7 +31,7 @@ class LLM(torch.nn.Module):
             "device_map": "auto",
             "revision": "main",
         }
-        if gpu_count > 0:
+        if gpu_count > 0 and getattr(args, 'max_memory', None):
             kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
         self.tokenizer = AutoTokenizer.from_pretrained(args.llm_model_path, use_fast=False, revision=kwargs["revision"])
         self.tokenizer.pad_token_id = 0
@@ -81,7 +81,7 @@ class LLM(torch.nn.Module):
         self.model = model
         print('Finish loading LLAMA!')
 
-        self.word_embedding = self.model.model.get_input_embeddings()
+        self.word_embedding = self.model.get_input_embeddings()
 
     @property
     def device(self):

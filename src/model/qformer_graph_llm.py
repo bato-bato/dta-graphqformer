@@ -1,288 +1,453 @@
 import contextlib
+import math
+import re
 import torch
 import torch.nn as nn
-from torch.cuda.amp import autocast as autocast
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from torch_scatter import scatter
 from src.model.gnn import load_gnn_model
+from src.utils.kd_loss import compute_topk_kd_loss_torch
 from peft import (
     LoraConfig,
     get_peft_model,
     prepare_model_for_kbit_training,
 )
 
-INST = '[INST]'
-EOS_USER = '[/INST]'
-EOS = '</s>'
-
 IGNORE_INDEX = -100
+
+LORA_ALL_LINEAR_MODULES = [
+    "q_proj", "k_proj", "v_proj", "o_proj",
+    "gate_proj", "up_proj", "down_proj",
+]
+LORA_QV_MODULES = ["q_proj", "v_proj"]
+
+
+def resolve_quantization_mode(requested_mode, model_name, model_path, total_vram_gb=None, bf16_supported=True):
+    """
+    Automatically selects Full BF16 on high-VRAM GPUs (e.g., G4 48GB/96GB, A100 80GB)
+    for 2-3x faster training and zero quantization loss, falling back to 4-bit NF4 QLoRA
+    when VRAM is limited relative to model scale.
+    """
+    if requested_mode in ("bf16", "fp16", "4bit"):
+        return requested_mode
+
+    if total_vram_gb is None:
+        return "4bit"
+
+    combined = f"{model_name} {model_path}".lower()
+    if any(tag in combined for tag in ("32b", "34b", "30b")):
+        min_vram_for_bf16 = 82.0  # Fits smoothly on single 96GB G4 Blackwell (with grad_ckpt)
+    elif any(tag in combined for tag in ("14b", "13b", "12b")):
+        min_vram_for_bf16 = 42.0  # Fits smoothly on 48GB / 96GB G4
+    else:
+        min_vram_for_bf16 = 22.0  # 3B-8B fits smoothly in BF16 on 24GB / 48GB / 96GB
+
+    if total_vram_gb >= min_vram_for_bf16:
+        return "bf16" if bf16_supported else "fp16"
+    return "4bit"
+
+
+def strip_thinking_blocks(text):
+    """Removes any residual <think>...</think> reasoning tags (e.g. from Qwen3 dense backbones)."""
+    cleaned = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL | re.IGNORECASE)
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>")[0]
+    return cleaned.strip()
+
+
+class GraphQFormerLayer(nn.Module):
+    """Single Pre-Norm Q-Former Transformer block: Self-Attn -> Cross-Attn -> FFN."""
+
+    def __init__(self, hidden_dim, num_heads=8, dropout=0.1, ffn_mult=4):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.self_attn = nn.MultiheadAttention(
+            embed_dim=hidden_dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.drop1 = nn.Dropout(dropout)
+
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.cross_attn = nn.MultiheadAttention(
+            embed_dim=hidden_dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.drop2 = nn.Dropout(dropout)
+
+        self.norm3 = nn.LayerNorm(hidden_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * ffn_mult),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * ffn_mult, hidden_dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, queries, kv_tensor, key_padding_mask):
+        q_norm = self.norm1(queries)
+        q_self, _ = self.self_attn(query=q_norm, key=q_norm, value=q_norm, need_weights=False)
+        queries = queries + self.drop1(q_self)
+
+        q_norm2 = self.norm2(queries)
+        q_cross, _ = self.cross_attn(
+            query=q_norm2,
+            key=kv_tensor,
+            value=kv_tensor,
+            key_padding_mask=key_padding_mask,
+            need_weights=False,
+        )
+        queries = queries + self.drop2(q_cross)
+
+        queries = queries + self.ffn(self.norm3(queries))
+        return queries
 
 
 class GraphQFormerModule(nn.Module):
-    def __init__(self, gnn_in_dim, gnn_hidden_dim, llm_dim=4096, num_query_tokens=16, num_heads=8, dropout=0.1):
-        super().__init__()
-        self.num_query_tokens = num_query_tokens
-        self.llm_dim = llm_dim
+    """
+    Directional Triplet-Aware Graph Q-Former (DTA-GraphQFormer).
 
-        # 1. Learnable Query Tokens
-        self.query_tokens = nn.Parameter(torch.zeros(1, num_query_tokens, llm_dim))
-        nn.init.normal_(self.query_tokens, std=0.02)
-
-        # Directional Role Embeddings for Neural Edge Asymmetry (Source vs Target Node)
-        self.source_role_emb = nn.Parameter(torch.zeros(1, llm_dim))
-        self.target_role_emb = nn.Parameter(torch.zeros(1, llm_dim))
-        nn.init.normal_(self.source_role_emb, std=0.02)
-        nn.init.normal_(self.target_role_emb, std=0.02)
-
-        # 2. Linear projection for Local Features (Raw SBERT node embeddings)
-        self.raw_node_proj = nn.Linear(gnn_in_dim, llm_dim)
-
-        # 3. Projection for Edge/Relation Features (Raw SBERT edge embeddings)
-        self.raw_edge_proj = nn.Linear(gnn_in_dim, llm_dim)
-
-        # 4. Triplet Fusion: [Node_src + SourceRole ; Edge_attr ; Node_dst + TargetRole] -> llm_dim
-        self.triplet_proj = nn.Sequential(
-            nn.Linear(3 * llm_dim, llm_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(llm_dim, llm_dim)
-        )
-
-        # 5. Projection for Global Features (GNN mean-pooled graph embedding)
-        self.gnn_graph_proj = nn.Sequential(
-            nn.Linear(gnn_hidden_dim, 2048),
-            nn.Sigmoid(),
-            nn.Linear(2048, llm_dim),
-        )
-
-        # 6. Self-Attention between Queries
-        self.self_attn = nn.MultiheadAttention(embed_dim=llm_dim, num_heads=num_heads, dropout=dropout, batch_first=True)
-        self.norm1 = nn.LayerNorm(llm_dim)
-
-        # 7. Cross-Attention from Queries to [Nodes ; Triplets ; Graph]
-        self.cross_attn = nn.MultiheadAttention(embed_dim=llm_dim, num_heads=num_heads, dropout=dropout, batch_first=True)
-        self.norm2 = nn.LayerNorm(llm_dim)
-        self.norm_kv = nn.LayerNorm(llm_dim)
-
-        # 8. Feed-Forward Network (FFN)
-        self.ffn = nn.Sequential(
-            nn.Linear(llm_dim, llm_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(llm_dim * 2, llm_dim),
-            nn.Dropout(dropout)
-        )
-        self.norm3 = nn.LayerNorm(llm_dim)
-
-    def forward(self, graphs, g_embeds):
-        """
-        graphs: PyG Batch containing graphs.x (raw SBERT node embeddings), graphs.edge_attr (edge embeddings), graphs.batch
-        g_embeds: Mean-pooled GNN graph embeddings [batch_size, gnn_hidden_dim]
-        """
-        device = g_embeds.device
-        batch_size = g_embeds.shape[0]
-
-        # Project global graph embeddings
-        proj_g_embeds = self.gnn_graph_proj(g_embeds)  # [batch_size, llm_dim]
-
-        # Project raw SBERT node embeddings (Local Features)
-        proj_raw_nodes = self.raw_node_proj(graphs.x)  # [total_nodes, llm_dim]
-
-        # Project raw SBERT edge embeddings if available and build Triplet embeddings [src ; relation ; dst]
-        if hasattr(graphs, 'edge_attr') and graphs.edge_attr is not None and len(graphs.edge_attr) > 0 and hasattr(graphs, 'edge_index'):
-            proj_raw_edges = self.raw_edge_proj(graphs.edge_attr)  # [total_edges, llm_dim]
-            src_nodes = graphs.edge_index[0]
-            dst_nodes = graphs.edge_index[1]
-            src_feats = proj_raw_nodes[src_nodes] + self.source_role_emb.to(proj_raw_nodes.dtype)
-            dst_feats = proj_raw_nodes[dst_nodes] + self.target_role_emb.to(proj_raw_nodes.dtype)
-            triplets = torch.cat([src_feats, proj_raw_edges, dst_feats], dim=-1)
-            proj_triplets = self.triplet_proj(triplets)  # [total_edges, llm_dim]
-        else:
-            proj_triplets = None
-
-        # Group nodes and edge triplets per graph sample
-        sample_kv_seqs = []
-        for i in range(batch_size):
-            node_mask = (graphs.batch == i)
-            nodes_i = proj_raw_nodes[node_mask]  # [N_i, llm_dim]
-            g_i = proj_g_embeds[i].unsqueeze(0)  # [1, llm_dim]
-
-            if proj_triplets is not None:
-                edge_mask = (graphs.batch[graphs.edge_index[0]] == i)
-                edges_i = proj_triplets[edge_mask]  # [E_i, llm_dim]
-                kv_i = torch.cat([nodes_i, edges_i, g_i], dim=0)  # [N_i + E_i + 1, llm_dim]
-            else:
-                kv_i = torch.cat([nodes_i, g_i], dim=0)
-
-            sample_kv_seqs.append(kv_i)
-
-        # Pad sequences to max_len in current batch
-        max_len = max([seq.shape[0] for seq in sample_kv_seqs])
-        padded_kv = []
-        padding_masks = []
-        for seq in sample_kv_seqs:
-            pad_len = max_len - seq.shape[0]
-            if pad_len > 0:
-                pad_tensor = torch.zeros(pad_len, self.llm_dim, device=device, dtype=seq.dtype)
-                seq_padded = torch.cat([seq, pad_tensor], dim=0)
-                mask = [False] * seq.shape[0] + [True] * pad_len
-            else:
-                seq_padded = seq
-                mask = [False] * seq.shape[0]
-
-            padded_kv.append(seq_padded)
-            padding_masks.append(mask)
-
-        key_value_tensor = torch.stack(padded_kv, dim=0)  # [batch_size, max_len, llm_dim]
-        key_padding_mask = torch.tensor(padding_masks, device=device)  # [batch_size, max_len]
-        key_value_tensor = self.norm_kv(key_value_tensor)
-
-        # Expand query tokens across batch size
-        queries = self.query_tokens.repeat(batch_size, 1, 1).to(device)  # [batch_size, num_query_tokens, llm_dim]
-
-        # Prevent MultiheadAttention NaN when all elements in key_padding_mask are True for empty graphs
-        for row in key_padding_mask:
-            if row.all():
-                row[0] = False
-
-        # 1. Self-Attention among Query Tokens
-        q_self, _ = self.self_attn(query=queries, key=queries, value=queries)
-        queries = self.norm1(queries + q_self)
-
-        # 2. Cross-Attention: Queries -> [Nodes ; Edge Triplets ; Global Graph]
-        q_cross, _ = self.cross_attn(
-            query=queries,
-            key=key_value_tensor,
-            value=key_value_tensor,
-            key_padding_mask=key_padding_mask
-        )
-        queries = self.norm2(queries + torch.nan_to_num(q_cross, nan=0.0))
-
-        # 3. Feed-Forward Network (FFN)
-        q_ffn = self.ffn(queries)
-        queries = self.norm3(queries + q_ffn)
-        queries = torch.nan_to_num(queries, nan=0.0)
-
-        return queries  # [batch_size, num_query_tokens, llm_dim]
-
-
-class QFormerGraphLLM(torch.nn.Module):
+    Operates in a compact bottleneck dimension `hidden_dim` (following BLIP-2) across
+    `num_layers` Pre-Norm Transformer blocks, then projects the K refined query tokens
+    into `llm_dim` matched to the LLM input embedding variance.
+    """
 
     def __init__(
         self,
-        args,
-        **kwargs
+        gnn_in_dim,
+        gnn_hidden_dim,
+        llm_dim=4096,
+        hidden_dim=768,
+        num_query_tokens=32,
+        num_layers=3,
+        num_heads=8,
+        dropout=0.1,
+        target_embed_std=0.02,
+        ablation_mode='full',
     ):
+        super().__init__()
+        if hidden_dim % num_heads != 0:
+            raise ValueError(f"qformer_hidden_dim ({hidden_dim}) must be divisible by num_heads ({num_heads}).")
+
+        self.hidden_dim = hidden_dim
+        self.llm_dim = llm_dim
+        self.num_query_tokens = num_query_tokens
+        self.ablation_mode = ablation_mode
+
+        # 1. Learnable Query Tokens in compact bottleneck space
+        self.query_tokens = nn.Parameter(torch.empty(1, num_query_tokens, hidden_dim))
+        nn.init.normal_(self.query_tokens, std=0.02)
+
+        # 2. Directional Role Embeddings for Asymmetric Edge Modeling (Source vs Target)
+        self.source_role_emb = nn.Parameter(torch.empty(1, hidden_dim))
+        self.target_role_emb = nn.Parameter(torch.empty(1, hidden_dim))
+        nn.init.normal_(self.source_role_emb, std=0.02)
+        nn.init.normal_(self.target_role_emb, std=0.02)
+
+        # 3. Structural Token-Type Embeddings: 0=Node, 1=Directed Triplet, 2=Global Graph
+        self.token_type_emb = nn.Embedding(3, hidden_dim)
+        nn.init.normal_(self.token_type_emb.weight, std=0.02)
+
+        # 4. Gated Residual Node Fusion (Local Raw SBERT + Multi-hop GNN Node Features)
+        self.raw_node_proj = nn.Linear(gnn_in_dim, hidden_dim)
+        self.gnn_node_proj = nn.Linear(gnn_hidden_dim, hidden_dim)
+        self.node_gate = nn.Linear(2 * hidden_dim, hidden_dim)
+        self.node_norm = nn.LayerNorm(hidden_dim)
+
+        # 5. Edge & Asymmetric Triplet Fusion: [Node_src + r_src ; Edge ; Node_dst + r_dst] -> hidden_dim
+        self.raw_edge_proj = nn.Linear(gnn_in_dim, hidden_dim)
+        self.triplet_proj = nn.Sequential(
+            nn.Linear(3 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        # 6. Global Graph Feature Projection (GELU + LayerNorm instead of saturating Sigmoid)
+        global_in_dim = gnn_in_dim if ablation_mode == 'no_gnn' else gnn_hidden_dim
+        self.gnn_graph_proj = nn.Sequential(
+            nn.Linear(global_in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        self.norm_kv = nn.LayerNorm(hidden_dim)
+
+        # 7. Stacked Pre-Norm Q-Former Transformer Layers
+        self.layers = nn.ModuleList([
+            GraphQFormerLayer(hidden_dim=hidden_dim, num_heads=num_heads, dropout=dropout)
+            for _ in range(num_layers)
+        ])
+        self.final_norm = nn.LayerNorm(hidden_dim)
+
+        # 8. Embedding-Scale-Matched Projection to LLM Hidden Space
+        self.llm_proj = nn.Linear(hidden_dim, llm_dim)
+        proj_init_std = max(1e-4, float(target_embed_std) / math.sqrt(hidden_dim))
+        nn.init.normal_(self.llm_proj.weight, mean=0.0, std=proj_init_std)
+        nn.init.zeros_(self.llm_proj.bias)
+
+    def forward(self, graphs, n_embeds, g_embeds):
+        device = g_embeds.device
+        batch_size = g_embeds.shape[0]
+        dtype = self.raw_node_proj.weight.dtype
+
+        x_raw = graphs.x.to(device=device, dtype=dtype)
+        n_embeds = n_embeds.to(device=device, dtype=dtype)
+        g_embeds = g_embeds.to(device=device, dtype=dtype)
+
+        global_type = self.token_type_emb.weight[2].unsqueeze(0)
+        proj_g_embeds = self.gnn_graph_proj(g_embeds) + global_type  # [B, hidden_dim]
+
+        raw_n = self.raw_node_proj(x_raw)
+        if self.ablation_mode == 'no_gnn':
+            fused_nodes = self.node_norm(raw_n)
+        else:
+            gnn_n = self.gnn_node_proj(n_embeds)
+            gate = torch.sigmoid(self.node_gate(torch.cat([raw_n, gnn_n], dim=-1)))
+            fused_nodes = self.node_norm(raw_n + gate * gnn_n)
+
+        node_type = self.token_type_emb.weight[0].unsqueeze(0)
+        node_tokens = fused_nodes + node_type
+
+        has_edges = (
+            self.ablation_mode != 'no_triplets'
+            and hasattr(graphs, 'edge_attr')
+            and graphs.edge_attr is not None
+            and graphs.edge_attr.numel() > 0
+            and hasattr(graphs, 'edge_index')
+            and graphs.edge_index is not None
+            and graphs.edge_index.numel() > 0
+        )
+        if has_edges:
+            edge_attr = graphs.edge_attr.to(device=device, dtype=dtype)
+            proj_edges = self.raw_edge_proj(edge_attr)
+            src_idx = graphs.edge_index[0].long()
+            dst_idx = graphs.edge_index[1].long()
+
+            if self.ablation_mode == 'no_role_emb':
+                src_feats = fused_nodes[src_idx]
+                dst_feats = fused_nodes[dst_idx]
+            else:
+                src_feats = fused_nodes[src_idx] + self.source_role_emb
+                dst_feats = fused_nodes[dst_idx] + self.target_role_emb
+
+            triplets = torch.cat([src_feats, proj_edges, dst_feats], dim=-1)
+            triplet_type = self.token_type_emb.weight[1].unsqueeze(0)
+            proj_triplets = self.triplet_proj(triplets) + triplet_type
+            edge_batch = graphs.batch[src_idx]
+        else:
+            proj_triplets = None
+            edge_batch = None
+
+        sample_kv_seqs = []
+        for i in range(batch_size):
+            nodes_i = node_tokens[graphs.batch == i]
+            g_i = proj_g_embeds[i].unsqueeze(0)
+            if proj_triplets is not None:
+                edges_i = proj_triplets[edge_batch == i]
+                kv_i = torch.cat([nodes_i, edges_i, g_i], dim=0)
+            else:
+                kv_i = torch.cat([nodes_i, g_i], dim=0)
+            sample_kv_seqs.append(kv_i)
+
+        max_len = max(seq.shape[0] for seq in sample_kv_seqs)
+        key_value_tensor = torch.zeros(batch_size, max_len, self.hidden_dim, device=device, dtype=dtype)
+        key_padding_mask = torch.ones(batch_size, max_len, device=device, dtype=torch.bool)
+
+        for i, seq in enumerate(sample_kv_seqs):
+            seq_len = seq.shape[0]
+            key_value_tensor[i, :seq_len] = seq
+            key_padding_mask[i, :seq_len] = False
+
+        key_value_tensor = self.norm_kv(key_value_tensor)
+        queries = self.query_tokens.expand(batch_size, -1, -1).contiguous()
+
+        for layer in self.layers:
+            queries = layer(queries, key_value_tensor, key_padding_mask)
+
+        q_latent = self.final_norm(queries)           # [B, K, hidden_dim]
+        graph_soft_tokens = self.llm_proj(q_latent)   # [B, K, llm_dim]
+        return graph_soft_tokens, q_latent
+
+
+class QFormerGraphLLM(torch.nn.Module):
+    """
+    Two-Stage Directional Triplet-Aware Graph Q-Former LLM/VLM.
+
+    Supports automatic Full BF16 + SDPA on high-VRAM GPUs (e.g., Google Cloud G4
+    RTX PRO 6000 Blackwell 48/96GB, A100 80GB) and 4-bit NF4 QLoRA on smaller GPUs,
+    across Qwen2.5, Qwen3 (non-thinking mode), Qwen-VL, Llama-3/3.1, and Llama-2.
+    """
+
+    def __init__(self, args, **kwargs):
         super().__init__()
         self.args = args
         self.max_txt_len = args.max_txt_len
         self.max_new_tokens = args.max_new_tokens
-        self.num_query_tokens = getattr(args, 'num_query_tokens', 16)
+        self.num_query_tokens = getattr(args, 'num_query_tokens', 32)
+        self.qformer_hidden_dim = getattr(args, 'qformer_hidden_dim', 768)
+        self.qformer_num_layers = getattr(args, 'qformer_num_layers', 3)
+        self.qformer_num_heads = getattr(args, 'qformer_num_heads', 8)
+        self.qformer_dropout = getattr(args, 'qformer_dropout', 0.1)
+        self.itc_dim = getattr(args, 'itc_dim', 512)
+        self.lambda_itc = getattr(args, 'lambda_itc', 0.1)
+        self.lambda_div = getattr(args, 'lambda_div', 0.01)
+        self.lambda_kd = getattr(args, 'lambda_kd', 0.5)
+        self.kd_temp = getattr(args, 'kd_temp', 2.0)
+        self.kd_loss_type = getattr(args, 'kd_loss_type', 'jsd')
+        self.ablation_mode = getattr(args, 'ablation_mode', 'full')
+        self._warned_mrope_fallback = False
+        self._kd_alignment_logged = False
+
+        # Enable TF32 for ~2x faster FP32 GNN/Q-Former matmuls on Ampere/Ada/Blackwell GPUs
+        if torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+
+        bf16_supported = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        total_vram_gb = None
+        if torch.cuda.is_available():
+            total_vram_gb = sum(
+                torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
+                for i in range(torch.cuda.device_count())
+            )
+
+        req_quant = getattr(args, 'quantization', 'auto')
+        self.quant_mode = resolve_quantization_mode(
+            req_quant, args.llm_model_name, args.llm_model_path, total_vram_gb, bf16_supported
+        )
+        if self.quant_mode == 'bf16':
+            self.compute_dtype = torch.bfloat16
+        elif self.quant_mode == 'fp16':
+            self.compute_dtype = torch.float16
+        else:
+            self.compute_dtype = torch.bfloat16 if bf16_supported else torch.float16
+
+        req_attn = getattr(args, 'attn_implementation', 'auto')
+        attn_impl = 'sdpa' if (req_attn == 'auto' and torch.cuda.is_available()) else ('eager' if req_attn == 'auto' else req_attn)
 
         gpu_count = torch.cuda.device_count()
-        kwargs = {
+        load_kwargs = {
             "device_map": "auto",
             "revision": "main",
         }
-        if gpu_count > 0:
-            kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
+        # Only set max_memory when explicitly requested (never artificially cap 96GB G4 at 80GB!)
+        if gpu_count > 0 and getattr(args, 'max_memory', None):
+            load_kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
 
-        self.tokenizer = AutoTokenizer.from_pretrained(args.llm_model_path, use_fast=False, revision=kwargs["revision"], trust_remote_code=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            args.llm_model_path,
+            use_fast=False,
+            revision=load_kwargs["revision"],
+            trust_remote_code=True,
+        )
         if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token_id = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+            self.tokenizer.pad_token_id = (
+                self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
+            )
         self.tokenizer.padding_side = 'left'
 
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True,
+        if self.quant_mode == '4bit':
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=self.compute_dtype,
+                bnb_4bit_use_double_quant=True,
+            )
+
+        combined_name = f"{args.llm_model_name} {args.llm_model_path}".lower()
+        self.is_qwen = 'qwen' in combined_name
+        self.is_vlm = 'vl' in combined_name
+        self.is_qwen3_thinking = ('qwen3' in combined_name) and (not self.is_vlm)
+        self.is_llama3 = ('llama-3' in combined_name) or ('llama3' in combined_name)
+
+        print(
+            f"Loading Backbone: {args.llm_model_path} | quant={self.quant_mode} | "
+            f"dtype={self.compute_dtype} | attn={attn_impl} | detected_vram={f'{total_vram_gb:.1f}GB' if total_vram_gb else 'CPU'}"
         )
 
-        is_vlm = 'vl' in args.llm_model_name.lower() or 'qwen' in args.llm_model_name.lower()
+        model = self._load_backbone_model(args.llm_model_path, attn_impl, load_kwargs)
 
-        if is_vlm:
-            print(f"Loading Qwen3-VL Model: {args.llm_model_path}...")
-            try:
-                from transformers import Qwen3VLForConditionalGeneration
-                model = Qwen3VLForConditionalGeneration.from_pretrained(
-                    args.llm_model_path,
-                    quantization_config=bnb_config,
-                    torch_dtype=torch.float16,
-                    low_cpu_mem_usage=True,
-                    trust_remote_code=True,
-                    **kwargs
-                )
-            except Exception as e_qwen3:
-                try:
-                    from transformers import AutoModelForVision2Seq
-                    model = AutoModelForVision2Seq.from_pretrained(
-                        args.llm_model_path,
-                        quantization_config=bnb_config,
-                        torch_dtype=torch.float16,
-                        low_cpu_mem_usage=True,
-                        trust_remote_code=True,
-                        **kwargs
-                    )
-                except Exception as e_vlm1:
-                    print(f"Fallback to AutoModelForCausalLM: {e_vlm1}")
-                    model = AutoModelForCausalLM.from_pretrained(
-                        args.llm_model_path,
-                        quantization_config=bnb_config,
-                        torch_dtype=torch.float16,
-                        low_cpu_mem_usage=True,
-                        trust_remote_code=True,
-                        **kwargs
-                    )
-        else:
-            model = AutoModelForCausalLM.from_pretrained(
-                args.llm_model_path,
-                quantization_config=bnb_config,
-                torch_dtype=torch.float16,
-                low_cpu_mem_usage=True,
-                trust_remote_code=True,
-                attn_implementation="eager",
-                **kwargs
-            )
+        use_grad_ckpt = getattr(args, 'grad_ckpt', False)
+        # Auto-enable grad checkpointing for 32B BF16 on single 96GB GPU to preserve safe headroom
+        if self.quant_mode in ('bf16', 'fp16') and any(t in combined_name for t in ('32b', '34b', '30b')) and (total_vram_gb or 0) < 120:
+            use_grad_ckpt = True
 
         if args.llm_frozen == 'True':
             print("Freezing Base Model!")
-            for name, param in model.named_parameters():
+            for _, param in model.named_parameters():
                 param.requires_grad = False
+            if use_grad_ckpt and hasattr(model, 'gradient_checkpointing_enable'):
+                model.gradient_checkpointing_enable()
+                if hasattr(model, 'enable_input_require_grads'):
+                    model.enable_input_require_grads()
         else:
-            print("Training Base Model with LORA!")
-            model = prepare_model_for_kbit_training(model)
-            lora_r: int = 8
-            lora_alpha: int = 16
-            lora_dropout: float = 0.05
-            lora_target_modules = [
-                "q_proj",
-                "v_proj",
-            ]
+            lora_r = getattr(args, 'lora_r', 16)
+            lora_alpha = getattr(args, 'lora_alpha', 32)
+            lora_dropout = getattr(args, 'lora_dropout', 0.05)
+            target_mode = getattr(args, 'lora_target_modules', 'all')
+            target_modules = LORA_ALL_LINEAR_MODULES if target_mode == 'all' else LORA_QV_MODULES
+            print(f"Training Base Model with LoRA (r={lora_r}, alpha={lora_alpha}, targets={target_mode})!")
+
+            if self.quant_mode == '4bit':
+                model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+                use_grad_ckpt = True
+            elif use_grad_ckpt and hasattr(model, 'gradient_checkpointing_enable'):
+                model.gradient_checkpointing_enable()
+                if hasattr(model, 'enable_input_require_grads'):
+                    model.enable_input_require_grads()
+
             config = LoraConfig(
                 r=lora_r,
                 lora_alpha=lora_alpha,
-                target_modules=lora_target_modules,
+                target_modules=target_modules,
                 lora_dropout=lora_dropout,
                 bias="none",
                 task_type="CAUSAL_LM",
             )
             model = get_peft_model(model, config)
 
+        if use_grad_ckpt and hasattr(model.config, 'use_cache'):
+            model.config.use_cache = False
+
         self.model = model
+        self.is_vlm = self.is_vlm and hasattr(self.model.config, 'vision_config')
         print('Finish loading Base Model!')
 
-        # Extract LLM/VLM hidden dimension dynamically
-        if hasattr(model.config, 'hidden_size'):
+        self.word_embedding = self._resolve_input_embeddings(self.model)
+        embed_device = self.word_embedding.weight.device
+
+        if hasattr(self.word_embedding, 'embedding_dim'):
+            llm_dim = self.word_embedding.embedding_dim
+        elif hasattr(model.config, 'hidden_size'):
             llm_dim = model.config.hidden_size
         elif hasattr(model.config, 'text_config') and hasattr(model.config.text_config, 'hidden_size'):
             llm_dim = model.config.text_config.hidden_size
         else:
             llm_dim = 4096
+        self.llm_dim = llm_dim
 
-        print(f"Detected Model Hidden Dimension (llm_dim): {llm_dim}")
+        with torch.no_grad():
+            target_embed_std = float(self.word_embedding.weight.detach().float().std().item())
+            if not math.isfinite(target_embed_std) or target_embed_std <= 0:
+                target_embed_std = 0.02
+        print(
+            f"Detected Model Hidden Dim: {llm_dim} | Word Emb Std: {target_embed_std:.5f} | "
+            f"Q-Former: d={self.qformer_hidden_dim}, L={self.qformer_num_layers}, K={self.num_query_tokens} | Ablation: {self.ablation_mode}"
+        )
+        if self.ablation_mode == 'no_graph' and args.llm_frozen == 'True':
+            print("⚠️ Notice: ablation_mode='no_graph' with llm_frozen='True' has no trainable CLM parameters (use --llm_frozen False for LoRA-only training).")
 
-        # 1. GNN Encoder for Topological Graph Features
+        self._init_prompt_templates()
+
+        # 1. GNN Structural Encoder
         self.graph_encoder = load_gnn_model[args.gnn_model_name](
             in_channels=args.gnn_in_dim,
             out_channels=args.gnn_hidden_dim,
@@ -290,91 +455,309 @@ class QFormerGraphLLM(torch.nn.Module):
             num_layers=args.gnn_num_layers,
             dropout=args.gnn_dropout,
             num_heads=args.gnn_num_heads,
-        ).to(self.model.device)
+        ).to(embed_device)
 
-        # 2. Q-Former Module combining Raw Node Embeddings (Local) + GNN Graph Embeddings (Global)
+        # 2. Compact Multi-Layer Directional Triplet-Aware Graph Q-Former
         self.qformer = GraphQFormerModule(
             gnn_in_dim=args.gnn_in_dim,
             gnn_hidden_dim=args.gnn_hidden_dim,
             llm_dim=llm_dim,
+            hidden_dim=self.qformer_hidden_dim,
             num_query_tokens=self.num_query_tokens,
-            num_heads=8
-        ).to(self.model.device)
+            num_layers=self.qformer_num_layers,
+            num_heads=self.qformer_num_heads,
+            dropout=self.qformer_dropout,
+            target_embed_std=target_embed_std,
+            ablation_mode=self.ablation_mode,
+        ).to(embed_device)
 
-        if hasattr(self.model, 'get_input_embeddings'):
-            self.word_embedding = self.model.get_input_embeddings()
-        elif hasattr(self.model, 'model') and hasattr(self.model.model, 'get_input_embeddings'):
-            self.word_embedding = self.model.model.get_input_embeddings()
+        # 3. Contrastive Alignment (ITC) Heads
+        self.graph_itc_proj = nn.Linear(self.qformer_hidden_dim, self.itc_dim).to(embed_device)
+        self.sbert_text_itc_proj = nn.Linear(args.gnn_in_dim, self.itc_dim).to(embed_device)
+        self.text_attn_scorer = nn.Sequential(
+            nn.Linear(llm_dim, 128),
+            nn.Tanh(),
+            nn.Linear(128, 1),
+        ).to(embed_device)
+        self.llm_text_itc_proj = nn.Linear(llm_dim, self.itc_dim).to(embed_device)
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(1.0 / 0.07), device=embed_device))
+
+    def _load_backbone_model(self, model_path, attn_impl, load_kwargs):
+        common = {
+            "torch_dtype": self.compute_dtype,
+            "low_cpu_mem_usage": True,
+            "trust_remote_code": True,
+            **load_kwargs,
+        }
+
+        if self.is_vlm:
+            import transformers
+            for loader_name in ('Qwen3VLForConditionalGeneration', 'AutoModelForImageTextToText', 'AutoModelForVision2Seq'):
+                loader_cls = getattr(transformers, loader_name, None)
+                if loader_cls is None:
+                    continue
+                for attempt_attn in ([attn_impl, None] if attn_impl != 'eager' else [None]):
+                    try:
+                        kw = dict(common)
+                        if attempt_attn:
+                            kw["attn_implementation"] = attempt_attn
+                        m = loader_cls.from_pretrained(model_path, **kw)
+                        print(f"Loaded VLM with {loader_name} (attn={attempt_attn or 'default'}).")
+                        return m
+                    except Exception as e_vlm:
+                        print(f"Loader {loader_name} (attn={attempt_attn}) skipped: {e_vlm}")
+
+        for attempt_attn in ([attn_impl, "eager"] if attn_impl != "eager" else ["eager"]):
+            try:
+                return AutoModelForCausalLM.from_pretrained(
+                    model_path,
+                    attn_implementation=attempt_attn,
+                    **common,
+                )
+            except Exception as e_causal:
+                if attempt_attn == "eager":
+                    raise
+                print(f"Attention '{attempt_attn}' unavailable ({e_causal}); falling back to 'eager'.")
+
+    @staticmethod
+    def _resolve_input_embeddings(model):
+        if hasattr(model, 'get_input_embeddings') and model.get_input_embeddings() is not None:
+            return model.get_input_embeddings()
+        if hasattr(model, 'model') and hasattr(model.model, 'get_input_embeddings'):
+            emb = model.model.get_input_embeddings()
+            if emb is not None:
+                return emb
+        raise RuntimeError("Could not locate input embeddings layer on base model.")
+
+    def _init_prompt_templates(self):
+        """Constructs model-native chat prefix, suffix, and real EOS stop token IDs."""
+        tok = self.tokenizer
+        if self.is_qwen:
+            self.prefix_ids = tok.encode("<|im_start|>user\n", add_special_tokens=False)
+            if self.is_qwen3_thinking:
+                # Explicitly disable Qwen3 <think> reasoning trace so outputs are crisp target sentences
+                self.suffix_ids = tok.encode(
+                    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+                    add_special_tokens=False,
+                )
+            else:
+                self.suffix_ids = tok.encode("<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False)
+
+            im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+            valid_im_end = isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id != tok.unk_token_id
+            self.eos_ids = [im_end_id] if valid_im_end else ([tok.eos_token_id] if tok.eos_token_id is not None else [0])
+            stop_ids = [
+                tid for tid in (im_end_id if valid_im_end else None, tok.eos_token_id)
+                if isinstance(tid, int) and tid >= 0 and tid != tok.unk_token_id
+            ]
+            self.stop_eos_ids = list(dict.fromkeys(stop_ids)) or self.eos_ids
+        elif self.is_llama3:
+            bos_ids = [tok.bos_token_id] if tok.bos_token_id is not None else []
+            self.prefix_ids = bos_ids + tok.encode("<|start_header_id|>user<|end_header_id|>\n\n", add_special_tokens=False)
+            self.suffix_ids = tok.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", add_special_tokens=False)
+            eot_id = tok.convert_tokens_to_ids("<|eot_id|>")
+            valid_eot = isinstance(eot_id, int) and eot_id >= 0 and eot_id != tok.unk_token_id
+            self.eos_ids = [eot_id] if valid_eot else ([tok.eos_token_id] if tok.eos_token_id is not None else [0])
+            stop_ids = [
+                tid for tid in (eot_id if valid_eot else None, tok.eos_token_id)
+                if isinstance(tid, int) and tid >= 0 and tid != tok.unk_token_id
+            ]
+            self.stop_eos_ids = list(dict.fromkeys(stop_ids)) or self.eos_ids
         else:
-            self.word_embedding = self.model.get_input_embeddings()
+            bos_ids = [tok.bos_token_id] if tok.bos_token_id is not None else []
+            self.prefix_ids = bos_ids + tok.encode("[INST] ", add_special_tokens=False)
+            self.suffix_ids = tok.encode(" [/INST] ", add_special_tokens=False)
+            self.eos_ids = [tok.eos_token_id] if tok.eos_token_id is not None else tok.encode("</s>", add_special_tokens=False)
+            self.stop_eos_ids = list(self.eos_ids)
 
     @property
     def device(self):
-        return list(self.parameters())[0].device
+        return self.word_embedding.weight.device
 
-    def maybe_autocast(self, dtype=torch.float16):
-        enable_autocast = self.device != torch.device("cpu")
-        if enable_autocast:
+    @property
+    def _embed_device(self):
+        return self.word_embedding.weight.device
+
+    def maybe_autocast(self, dtype=None):
+        dtype = dtype or self.compute_dtype
+        if self._embed_device.type == 'cuda':
+            if hasattr(torch, 'amp') and hasattr(torch.amp, 'autocast'):
+                return torch.amp.autocast('cuda', dtype=dtype)
             return torch.cuda.amp.autocast(dtype=dtype)
-        else:
-            return contextlib.nullcontext()
+        return contextlib.nullcontext()
 
     def encode_graphs(self, samples):
-        graphs = samples['graph']
-        graphs = graphs.to(self.model.device)
-        n_embeds, _ = self.graph_encoder(graphs.x, graphs.edge_index.long(), graphs.edge_attr)
-        g_embeds = scatter(n_embeds, graphs.batch, dim=0, reduce='mean')
-        return g_embeds
+        batch_size = len(samples['id'])
+        graphs = samples['graph'].to(self._embed_device)
+        if self.ablation_mode == 'no_gnn':
+            n_embeds = graphs.x
+        else:
+            n_embeds, _ = self.graph_encoder(graphs.x, graphs.edge_index.long(), graphs.edge_attr)
+        g_embeds = scatter(n_embeds, graphs.batch, dim=0, reduce='mean', dim_size=batch_size)
+        return graphs, n_embeds, g_embeds
+
+    def compute_diversity_loss(self, q_latent):
+        B, K, _ = q_latent.shape
+        if K <= 1:
+            return q_latent.new_zeros(())
+        q_norm = F.normalize(self.graph_itc_proj(q_latent.float()), p=2, dim=-1)
+        gram = torch.bmm(q_norm, q_norm.transpose(1, 2))
+        eye = torch.eye(K, device=gram.device, dtype=torch.bool).unsqueeze(0)
+        off_diag = gram.masked_select(~eye)
+        return (off_diag ** 2).mean()
+
+    def _encode_target_text_itc(self, graphs, labels_input_ids_list, batch_size, device):
+        if hasattr(graphs, 'y_emb') and graphs.y_emb is not None and graphs.y_emb.numel() > 0:
+            y_emb = graphs.y_emb.to(device=device, dtype=torch.float32)
+            if y_emb.dim() == 1:
+                y_emb = y_emb.view(batch_size, -1)
+            elif y_emb.dim() == 3:
+                y_emb = y_emb.squeeze(1)
+            if y_emb.shape[0] == batch_size and y_emb.shape[-1] == self.sbert_text_itc_proj.in_features:
+                return F.normalize(self.sbert_text_itc_proj(y_emb), p=2, dim=-1)
+
+        pooled_list = []
+        for label_ids in labels_input_ids_list:
+            if len(label_ids) > 0:
+                tok_ids = torch.tensor(label_ids, dtype=torch.long, device=device)
+                tok_emb = self.word_embedding(tok_ids).detach().float()
+                attn_weights = torch.softmax(self.text_attn_scorer(tok_emb), dim=0)
+                pooled = (attn_weights * tok_emb).sum(dim=0)
+            else:
+                pooled = torch.zeros(self.llm_dim, device=device, dtype=torch.float32)
+            pooled_list.append(pooled)
+        pooled_batch = torch.stack(pooled_list, dim=0)
+        return F.normalize(self.llm_text_itc_proj(pooled_batch), p=2, dim=-1)
+
+    def compute_contrastive_loss(self, q_latent, graphs, samples, labels_input_ids_list):
+        device = q_latent.device
+        batch_size = q_latent.shape[0]
+        if batch_size < 2:
+            return q_latent.new_zeros(())
+
+        q_proj = F.normalize(self.graph_itc_proj(q_latent.float()), p=2, dim=-1)
+        t_proj = self._encode_target_text_itc(graphs, labels_input_ids_list, batch_size, device)
+
+        sim_all = torch.einsum('bkd,cd->bkc', q_proj, t_proj)
+        sim_g2t, _ = sim_all.max(dim=1)
+
+        scale = self.logit_scale.exp().clamp(max=100.0)
+        logits = sim_g2t * scale
+
+        pos_mask = torch.eye(batch_size, device=device, dtype=torch.bool)
+        graph_sigs = samples.get('graph_sig', None)
+        if graph_sigs is not None and len(graph_sigs) == batch_size:
+            for i in range(batch_size):
+                sig_i = graph_sigs[i]
+                if not sig_i:
+                    continue
+                for j in range(i + 1, batch_size):
+                    if graph_sigs[j] == sig_i:
+                        pos_mask[i, j] = True
+                        pos_mask[j, i] = True
+
+        pos_mask_f = pos_mask.float()
+        log_prob_g2t = F.log_softmax(logits, dim=1)
+        loss_g2t = -(log_prob_g2t * pos_mask_f).sum(dim=1) / pos_mask_f.sum(dim=1).clamp(min=1.0)
+
+        log_prob_t2g = F.log_softmax(logits.T, dim=1)
+        loss_t2g = -(log_prob_t2g * pos_mask_f.T).sum(dim=1) / pos_mask_f.T.sum(dim=1).clamp(min=1.0)
+
+        return 0.5 * (loss_g2t.mean() + loss_t2g.mean())
+
+    def _build_position_ids(self, attention_mask):
+        pos_ids = attention_mask.long().cumsum(-1) - 1
+        pos_ids.masked_fill_(attention_mask == 0, 0)
+        if self.is_vlm:
+            return pos_ids.unsqueeze(0).expand(3, -1, -1).contiguous()
+        return pos_ids
+
+    def forward_stage1(self, samples):
+        batch_size = len(samples['id'])
+        if batch_size < 2:
+            raise ValueError(
+                "Stage 1 contrastive alignment requires --batch_size >= 2 "
+                "(got batch_size=1, which produces trivial zero contrastive loss)."
+            )
+
+        graphs, n_embeds, g_embeds = self.encode_graphs(samples)
+        _, q_latent = self.qformer(graphs, n_embeds, g_embeds)
+
+        labels = self.tokenizer(samples["label"], add_special_tokens=False)
+        labels_ids_list = [labels.input_ids[i][:self.max_new_tokens] for i in range(batch_size)]
+
+        itc_loss = self.compute_contrastive_loss(q_latent, graphs, samples, labels_ids_list)
+        if self.ablation_mode == 'no_div' or self.lambda_div <= 0:
+            return itc_loss
+        div_loss = self.compute_diversity_loss(q_latent)
+        return itc_loss + self.lambda_div * div_loss
 
     def forward(self, samples):
+        device = self._embed_device
+        emb_dtype = self.word_embedding.weight.dtype
+        batch_size = len(samples['id'])
 
         questions = self.tokenizer(samples["question"], add_special_tokens=False)
         labels = self.tokenizer(samples["label"], add_special_tokens=False)
 
-        eos_tokens = self.tokenizer(EOS, add_special_tokens=False)
-        eos_user_tokens = self.tokenizer(EOS_USER, add_special_tokens=False)
-        inst_tokens = self.tokenizer(INST, add_special_tokens=False)
+        prefix_embeds = self.word_embedding(torch.tensor(self.prefix_ids, dtype=torch.long, device=device))
+        suffix_embeds = self.word_embedding(torch.tensor(self.suffix_ids, dtype=torch.long, device=device))
+        eos_embeds = self.word_embedding(torch.tensor(self.eos_ids, dtype=torch.long, device=device))
+        pad_embeds = self.word_embedding(torch.tensor([self.tokenizer.pad_token_id], dtype=torch.long, device=device))
 
-        bos_id = self.tokenizer.bos_token_id if self.tokenizer.bos_token_id is not None else (self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0)
-        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else (self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0)
+        if self.ablation_mode == 'no_graph':
+            graphs, q_latent, graph_soft_tokens = None, None, None
+        else:
+            graphs, n_embeds, g_embeds = self.encode_graphs(samples)
+            graph_soft_tokens, q_latent = self.qformer(graphs, n_embeds, g_embeds)
+            graph_soft_tokens = graph_soft_tokens.to(dtype=emb_dtype)
 
-        bos_embeds = self.word_embedding(torch.tensor([bos_id]).to(self.model.device))
-        inst_embeds = self.word_embedding(torch.tensor(inst_tokens.input_ids).to(self.model.device))
-        pad_embeds = self.word_embedding(torch.tensor(pad_id).to(self.model.device)).unsqueeze(0)
-
-        # Encode Graphs via GNN & Q-Former (Local Raw Nodes + Global GNN Graph Embedding)
-        g_embeds = self.encode_graphs(samples)
-        graph_soft_tokens = self.qformer(samples['graph'], g_embeds).to(self.word_embedding.weight.dtype)
-
-        batch_size = len(samples['id'])
         batch_inputs_embeds = []
         batch_attention_mask = []
         batch_label_input_ids = []
+        truncated_label_ids = []
+        sample_prompt_lens = []
+        sample_target_full_ids = []
+        sample_pad_lens = []
+
         for i in range(batch_size):
-            # Format: BOS + [INST] + [Soft Tokens] + [Question] + [/INST] + [Label] + [EOS]
-            q_embeds = self.word_embedding(torch.tensor(questions.input_ids[i]).to(self.model.device))
-            eos_user_embeds = self.word_embedding(torch.tensor(eos_user_tokens.input_ids).to(self.model.device))
-            label_embeds = self.word_embedding(torch.tensor(labels.input_ids[i]).to(self.model.device))
-            eos_embeds = self.word_embedding(torch.tensor(eos_tokens.input_ids).to(self.model.device))
+            q_ids = questions.input_ids[i][:self.max_txt_len]
+            lbl_ids = labels.input_ids[i][:self.max_new_tokens]
+            truncated_label_ids.append(lbl_ids)
 
-            inputs_embeds = torch.cat([bos_embeds, inst_embeds, graph_soft_tokens[i], q_embeds, eos_user_embeds, label_embeds, eos_embeds], dim=0)
+            q_embeds = self.word_embedding(torch.tensor(q_ids, dtype=torch.long, device=device))
+            lbl_embeds = self.word_embedding(torch.tensor(lbl_ids, dtype=torch.long, device=device))
 
-            label_input_ids = [IGNORE_INDEX] * (1 + len(inst_tokens.input_ids) + self.num_query_tokens + len(questions.input_ids[i]) + len(eos_user_tokens.input_ids)) + labels.input_ids[i] + eos_tokens.input_ids
+            parts = [prefix_embeds]
+            num_graph_toks = 0
+            if graph_soft_tokens is not None:
+                parts.append(graph_soft_tokens[i])
+                num_graph_toks = graph_soft_tokens[i].shape[0]
+            parts.extend([q_embeds, suffix_embeds, lbl_embeds, eos_embeds])
 
+            inputs_embeds = torch.cat(parts, dim=0)
+            prompt_len = len(self.prefix_ids) + num_graph_toks + len(q_ids) + len(self.suffix_ids)
+            target_full_ids = lbl_ids + self.eos_ids
+            label_input_ids = [IGNORE_INDEX] * prompt_len + target_full_ids
+
+            sample_prompt_lens.append(prompt_len)
+            sample_target_full_ids.append(target_full_ids)
             batch_inputs_embeds.append(inputs_embeds)
             batch_attention_mask.append([1] * inputs_embeds.shape[0])
             batch_label_input_ids.append(label_input_ids)
 
-        max_length = max([x.shape[0] for x in batch_inputs_embeds])
+        max_length = max(x.shape[0] for x in batch_inputs_embeds)
         for i in range(batch_size):
             pad_length = max_length - batch_inputs_embeds[i].shape[0]
-            batch_inputs_embeds[i] = torch.cat([pad_embeds.repeat(pad_length, 1), batch_inputs_embeds[i]])
-            batch_attention_mask[i] = [0] * pad_length + batch_attention_mask[i]
-            batch_label_input_ids[i] = [IGNORE_INDEX] * pad_length + batch_label_input_ids[i]
+            sample_pad_lens.append(pad_length)
+            if pad_length > 0:
+                batch_inputs_embeds[i] = torch.cat([pad_embeds.repeat(pad_length, 1), batch_inputs_embeds[i]], dim=0)
+                batch_attention_mask[i] = [0] * pad_length + batch_attention_mask[i]
+                batch_label_input_ids[i] = [IGNORE_INDEX] * pad_length + batch_label_input_ids[i]
 
-        inputs_embeds = torch.stack(batch_inputs_embeds, dim=0).to(self.model.device).to(self.word_embedding.weight.dtype)
-        attention_mask = torch.tensor(batch_attention_mask).to(self.model.device)
-        label_input_ids = torch.tensor(batch_label_input_ids).to(self.model.device)
+        inputs_embeds = torch.stack(batch_inputs_embeds, dim=0).to(device=device, dtype=emb_dtype)
+        attention_mask = torch.tensor(batch_attention_mask, dtype=torch.long, device=device)
+        label_input_ids = torch.tensor(batch_label_input_ids, dtype=torch.long, device=device)
 
         with self.maybe_autocast():
             kwargs_forward = {
@@ -383,125 +766,140 @@ class QFormerGraphLLM(torch.nn.Module):
                 "return_dict": True,
                 "labels": label_input_ids,
             }
-            if hasattr(self, 'args') and ('vl' in self.args.llm_model_name.lower() or 'qwen' in self.args.llm_model_name.lower()):
-                seq_len = inputs_embeds.shape[1]
-                pos_ids = torch.arange(seq_len, device=self.model.device).unsqueeze(0).expand(batch_size, -1)
-                pos_ids_3d = pos_ids.unsqueeze(0).repeat(3, 1, 1)  # [3, batch_size, seq_len] for Qwen3-VL MRoPE
-                kwargs_forward["position_ids"] = pos_ids_3d
+            if self.is_vlm:
+                kwargs_forward["position_ids"] = self._build_position_ids(attention_mask)
 
             try:
                 outputs = self.model(**kwargs_forward)
-            except Exception:
-                kwargs_forward.pop("position_ids", None)
-                outputs = self.model(**kwargs_forward)
+            except Exception as e_fwd:
+                if "position_ids" in kwargs_forward:
+                    if not self._warned_mrope_fallback:
+                        print(f"⚠️ Notice: 3D MRoPE position_ids fallback triggered ({e_fwd}); using default position_ids.")
+                        self._warned_mrope_fallback = True
+                    kwargs_forward.pop("position_ids", None)
+                    outputs = self.model(**kwargs_forward)
+                else:
+                    raise
 
             clm_loss = outputs.loss
 
-        # Add InfoNCE Text-Graph Contrastive Alignment Loss if batch_size > 1
-        if batch_size > 1:
-            contrastive_loss = self.compute_contrastive_loss(graph_soft_tokens, [labels.input_ids[i] for i in range(batch_size)])
-            total_loss = clm_loss + 0.1 * contrastive_loss
-        else:
-            total_loss = clm_loss
+        total_loss = clm_loss
+
+        # Option 4: Privileged Cross-Modal & Cross-Scale Offline Top-K KD (Train only, exact causal alignment)
+        teacher_topk_list = samples.get('teacher_topk', None)
+        if (
+            self.training
+            and self.ablation_mode != 'no_kd'
+            and self.lambda_kd > 0
+            and teacher_topk_list is not None
+        ):
+            student_logits = outputs.logits  # [B, max_length, V]
+            kd_losses = []
+            for i in range(batch_size):
+                tk = teacher_topk_list[i]
+                if tk is None:
+                    continue
+                tgt_ids = sample_target_full_ids[i]
+                cached_tgt = tk["target_ids"]
+                if len(tgt_ids) != int(cached_tgt.shape[0]) or not torch.equal(
+                    torch.tensor(tgt_ids, dtype=torch.int32), cached_tgt
+                ):
+                    raise ValueError(
+                        f"Tokenizer mismatch between Privileged Teacher cache and Student (sample id={samples['id'][i]}): "
+                        f"Student target len={len(tgt_ids)} vs Teacher cached len={int(cached_tgt.shape[0])}. "
+                        f"Ensure Teacher and Student share the exact same tokenizer family (e.g., Qwen3-32B -> Qwen3-8B/14B) "
+                        f"and identical --max_new_tokens."
+                    )
+
+                pos_start = sample_pad_lens[i] + sample_prompt_lens[i] - 1
+                pos_end = pos_start + len(tgt_ids)
+                pred_logits_i = student_logits[i, pos_start:pos_end, :]  # [L_i, V]
+                kd_i = compute_topk_kd_loss_torch(
+                    pred_logits_i,
+                    tk["indices"],
+                    tk["values"],
+                    temperature=self.kd_temp,
+                    loss_type=self.kd_loss_type,
+                )
+                kd_losses.append(kd_i)
+
+            if kd_losses:
+                if not self._kd_alignment_logged:
+                    print(
+                        f"✅ Privileged Top-K KD active & token-aligned "
+                        f"(loss={self.kd_loss_type}, tau={self.kd_temp}, lambda_kd={self.lambda_kd})!"
+                    )
+                    self._kd_alignment_logged = True
+                total_loss = total_loss + self.lambda_kd * torch.stack(kd_losses).mean()
+
+        if q_latent is not None:
+            if batch_size > 1 and self.ablation_mode != 'no_itc' and self.lambda_itc > 0:
+                itc_loss = self.compute_contrastive_loss(q_latent, graphs, samples, truncated_label_ids)
+                total_loss = total_loss + self.lambda_itc * itc_loss
+
+            if self.ablation_mode != 'no_div' and self.lambda_div > 0:
+                div_loss = self.compute_diversity_loss(q_latent)
+                total_loss = total_loss + self.lambda_div * div_loss
 
         return total_loss
 
-    def compute_contrastive_loss(self, graph_soft_tokens, labels_input_ids_list):
-        """
-        Computes InfoNCE Graph-Text Contrastive Alignment Loss between 
-        Q-Former Soft Tokens and Target Text Label Embeddings.
-        """
-        device = graph_soft_tokens.device
-        batch_size = graph_soft_tokens.shape[0]
-
-        # Pool graph soft tokens [batch_size, num_query_tokens, llm_dim] -> [batch_size, llm_dim]
-        z_g = graph_soft_tokens.mean(dim=1)
-        z_g = torch.nn.functional.normalize(z_g.float(), p=2, dim=-1)
-
-        # Pool target text label embeddings
-        z_t_list = []
-        for label_ids in labels_input_ids_list:
-            if len(label_ids) > 0:
-                t_emb = self.word_embedding(torch.tensor(label_ids).to(device)).mean(dim=0)
-            else:
-                t_emb = torch.zeros(self.qformer.llm_dim, device=device)
-            z_t_list.append(t_emb)
-        z_t = torch.stack(z_t_list, dim=0)
-        z_t = torch.nn.functional.normalize(z_t.float(), p=2, dim=-1)
-
-        # Cosine Similarity Matrix with temperature = 0.07
-        temp = 0.07
-        sim = torch.matmul(z_g, z_t.T) / temp  # [batch_size, batch_size]
-        targets = torch.arange(batch_size, device=device)
-
-        loss_g2t = torch.nn.functional.cross_entropy(sim, targets)
-        loss_t2g = torch.nn.functional.cross_entropy(sim.T, targets)
-        contrastive_loss = (loss_g2t + loss_t2g) / 2.0
-        return contrastive_loss
-
-    def forward_stage1(self, samples):
-        """
-        Stage 1: Pure Contrastive Alignment Pre-training.
-        Bypasses LLM decoder generation for ultra-fast training of Q-Former & GNN alignment.
-        """
-        g_embeds = self.encode_graphs(samples)
-        graph_soft_tokens = self.qformer(samples['graph'], g_embeds).to(self.word_embedding.weight.dtype)
-
-        labels = self.tokenizer(samples["label"], add_special_tokens=False)
-        batch_size = len(samples['id'])
-
-        contrastive_loss = self.compute_contrastive_loss(graph_soft_tokens, [labels.input_ids[i] for i in range(batch_size)])
-        return contrastive_loss
-
+    @torch.no_grad()
     def inference(self, samples):
+        device = self._embed_device
+        emb_dtype = self.word_embedding.weight.dtype
+        batch_size = len(samples['id'])
 
         questions = self.tokenizer(samples["question"], add_special_tokens=False)
 
-        eos_user_tokens = self.tokenizer(EOS_USER, add_special_tokens=False)
-        inst_tokens = self.tokenizer(INST, add_special_tokens=False)
+        prefix_embeds = self.word_embedding(torch.tensor(self.prefix_ids, dtype=torch.long, device=device))
+        suffix_embeds = self.word_embedding(torch.tensor(self.suffix_ids, dtype=torch.long, device=device))
+        pad_embeds = self.word_embedding(torch.tensor([self.tokenizer.pad_token_id], dtype=torch.long, device=device))
 
-        bos_id = self.tokenizer.bos_token_id if self.tokenizer.bos_token_id is not None else (self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0)
-        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else (self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0)
+        if self.ablation_mode == 'no_graph':
+            graph_soft_tokens = None
+        else:
+            graphs, n_embeds, g_embeds = self.encode_graphs(samples)
+            graph_soft_tokens, _ = self.qformer(graphs, n_embeds, g_embeds)
+            graph_soft_tokens = graph_soft_tokens.to(dtype=emb_dtype)
 
-        bos_embeds = self.word_embedding(torch.tensor([bos_id]).to(self.model.device))
-        inst_embeds = self.word_embedding(torch.tensor(inst_tokens.input_ids).to(self.model.device))
-        pad_embeds = self.word_embedding(torch.tensor(pad_id).to(self.model.device)).unsqueeze(0)
-
-        # Encode Graphs via GNN & Q-Former (Local Raw Nodes + Global GNN Graph Embedding)
-        g_embeds = self.encode_graphs(samples)
-        graph_soft_tokens = self.qformer(samples['graph'], g_embeds).to(self.word_embedding.weight.dtype)
-
-        batch_size = len(samples['id'])
         batch_inputs_embeds = []
         batch_attention_mask = []
         for i in range(batch_size):
-            q_embeds = self.word_embedding(torch.tensor(questions.input_ids[i]).to(self.model.device))
-            eos_user_embeds = self.word_embedding(torch.tensor(eos_user_tokens.input_ids).to(self.model.device))
+            q_ids = questions.input_ids[i][:self.max_txt_len]
+            q_embeds = self.word_embedding(torch.tensor(q_ids, dtype=torch.long, device=device))
 
-            inputs_embeds = torch.cat([bos_embeds, inst_embeds, graph_soft_tokens[i], q_embeds, eos_user_embeds], dim=0)
+            parts = [prefix_embeds]
+            if graph_soft_tokens is not None:
+                parts.append(graph_soft_tokens[i])
+            parts.extend([q_embeds, suffix_embeds])
+
+            inputs_embeds = torch.cat(parts, dim=0)
             batch_inputs_embeds.append(inputs_embeds)
             batch_attention_mask.append([1] * inputs_embeds.shape[0])
 
-        max_length = max([x.shape[0] for x in batch_inputs_embeds])
+        max_length = max(x.shape[0] for x in batch_inputs_embeds)
         for i in range(batch_size):
             pad_length = max_length - batch_inputs_embeds[i].shape[0]
-            batch_inputs_embeds[i] = torch.cat([pad_embeds.repeat(pad_length, 1), batch_inputs_embeds[i]])
-            batch_attention_mask[i] = [0] * pad_length + batch_attention_mask[i]
+            if pad_length > 0:
+                batch_inputs_embeds[i] = torch.cat([pad_embeds.repeat(pad_length, 1), batch_inputs_embeds[i]], dim=0)
+                batch_attention_mask[i] = [0] * pad_length + batch_attention_mask[i]
 
-        inputs_embeds = torch.stack(batch_inputs_embeds, dim=0).to(self.model.device).to(self.word_embedding.weight.dtype)
-        attention_mask = torch.tensor(batch_attention_mask).to(self.model.device)
+        inputs_embeds = torch.stack(batch_inputs_embeds, dim=0).to(device=device, dtype=emb_dtype)
+        attention_mask = torch.tensor(batch_attention_mask, dtype=torch.long, device=device)
 
         num_beams = getattr(self.args, 'num_beams', 1)
         length_penalty = getattr(self.args, 'length_penalty', 1.0)
+        eos_id_arg = self.stop_eos_ids if len(self.stop_eos_ids) > 1 else self.stop_eos_ids[0]
 
         gen_kwargs = {
             "inputs_embeds": inputs_embeds,
             "max_new_tokens": self.max_new_tokens,
-            "min_new_tokens": 5,
+            "min_new_tokens": 3,
             "attention_mask": attention_mask,
             "pad_token_id": self.tokenizer.pad_token_id,
-            "eos_token_id": self.tokenizer.eos_token_id,
+            "eos_token_id": eos_id_arg,
             "use_cache": True,
+            "do_sample": False,
         }
 
         if num_beams > 1:
@@ -509,34 +907,40 @@ class QFormerGraphLLM(torch.nn.Module):
             gen_kwargs["length_penalty"] = length_penalty
             gen_kwargs["no_repeat_ngram_size"] = 3
             gen_kwargs["early_stopping"] = True
-            gen_kwargs["do_sample"] = False
-        else:
-            gen_kwargs["do_sample"] = False
 
-        outputs = self.model.generate(**gen_kwargs)
+        with self.maybe_autocast():
+            outputs = self.model.generate(**gen_kwargs)
+
         raw_preds = self.tokenizer.batch_decode(outputs, skip_special_tokens=True)
         pred = []
         for p in raw_preds:
-            p_clean = p.split('</s>')[0].split('<|im_end|>')[0].split('<|endoftext|>')[0].split('<tool_call>')[0].strip()
+            p_clean = strip_thinking_blocks(p)
+            p_clean = (
+                p_clean.split('</s>')[0]
+                .split('<|im_end|>')[0]
+                .split('<|eot_id|>')[0]
+                .split('<|endoftext|>')[0]
+                .split('<tool_call>')[0]
+                .strip()
+            )
             p_clean = p_clean.strip('"\'').replace(" .", ".").replace(" ,", ",").replace(" 's", "'s")
             pred.append(p_clean)
 
-        return {'id': samples['id'],
-                'pred': pred,
-                'label': samples['label'],
-                'all_labels': samples.get('all_labels', samples['label']),
-                'question': samples['question'],
-                'desc': samples['desc'], }
+        return {
+            'id': samples['id'],
+            'pred': pred,
+            'label': samples['label'],
+            'all_labels': samples.get('all_labels', samples['label']),
+            'question': samples['question'],
+            'desc': samples['desc'],
+        }
 
     def print_trainable_params(self):
         trainable_params = 0
         all_param = 0
-
         for _, param in self.named_parameters():
             num_params = param.numel()
-
             all_param += num_params
             if param.requires_grad:
                 trainable_params += num_params
-
         return trainable_params, all_param

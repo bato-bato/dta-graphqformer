@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS & Editor junk
+.DS_Store
+__MACOSX/
+Thumbs.db
+.ipynb_checkpoints/
+*.swp
+.vscode/
+.idea/
+
+# Secrets & environment
+.env
+.env.*
+serpapi_cache.json
+
+# Experiment outputs & logs
+output/
+wandb/
+extracted_knowledge*/
+*.pth
+*.ckpt
+*.log
+
+# Preprocessed large graph caches
+dataset/*/nodes/
+dataset/*/edges/
+dataset/*/graphs/
+dataset/*/cached_graphs/
+dataset/*/cached_desc/
+dataset/*/split/
+dataset/*/q_embs.pt

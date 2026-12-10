@@ -1,25 +1,20 @@
 import os
 import sys
 import json
-import re
 import argparse
-import torch
-from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, *args, **kwargs):
+        return iterable
+    tqdm.write = print
 
-# Model choices dictionary
-MODEL_MAP = {
-    "qwen2.5_14b": "Qwen/Qwen2.5-14B-Instruct",
-    "qwen2.5_14b_awq": "Qwen/Qwen2.5-14B-Instruct-AWQ",
-    "qwen2.5_7b": "Qwen/Qwen2.5-7B-Instruct",
-    "qwen3_vl_4b": "Qwen/Qwen3-VL-4B-Instruct",
-    "7b_chat": "NousResearch/Llama-2-7b-chat-hf",
-    "llama3_8b": "NousResearch/Meta-Llama-3-8B-Instruct",
-    "gemma2_9b": "google/gemma-2-9b-it",
-}
-def sanitize_filename(name):
-    """Sanitizes string to be safe for filenames."""
-    return re.sub(r'[\\/*?:"<>|]', '_', str(name)).strip().replace(' ', '_')
+from src.utils.kb_llm import (
+    MODEL_MAP,
+    sanitize_filename,
+    load_llm_and_tokenizer,
+    generate_chat_response,
+)
 
 
 def build_node_context(node):
@@ -32,7 +27,6 @@ def build_node_context(node):
     description_graph = node.get("description_graph", "")
     node_type = node.get("type", "")
 
-    # Snippets from attached documents
     doc_snippets = []
     for doc in node.get("documents", []):
         title = doc.get("title", "")
@@ -42,7 +36,7 @@ def build_node_context(node):
 
     docs_text = "\n".join(doc_snippets) if doc_snippets else "  No extra document attached."
 
-    context = f"""Node ID: {node.get('kb_id', '')}
+    return f"""Node ID: {node.get('kb_id', '')}
 Name (English): {node_name}
 Name (Vietnamese): {node_name_vi}
 Type: {node_type}
@@ -52,53 +46,6 @@ Visual Cues / Characteristics: {visual_cues}
 Graph Relations / Features: {description_graph}
 Attached Knowledge Documents:
 {docs_text}"""
-    return context
-
-
-def load_llm_and_tokenizer(model_key, model_path, load_in_4bit=False):
-    """Loads LLM and Tokenizer safely supporting AWQ, 4-bit, and 16-bit models."""
-    print(f"🚀 Loading LLM model key: '{model_key}' -> path: '{model_path}'...")
-
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
-
-    is_awq = "awq" in model_key.lower() or "awq" in model_path.lower()
-
-    if is_awq:
-        print("⚡ Loading with AWQ quantization mode...")
-        model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            device_map="auto",
-            torch_dtype=torch.float16,
-            trust_remote_code=True
-        )
-    elif load_in_4bit:
-        print("⚡ Loading with 4-bit BitsAndBytes quantization mode...")
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True,
-        )
-        model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            quantization_config=bnb_config,
-            device_map="auto",
-            torch_dtype=torch.float16,
-            trust_remote_code=True
-        )
-    else:
-        print("⚡ Loading in 16-bit FP16 mode...")
-        model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            device_map="auto",
-            torch_dtype=torch.float16,
-            trust_remote_code=True
-        )
-
-    model.eval()
-    return model, tokenizer
 
 
 def generate_node_knowledge(model, tokenizer, context, max_new_tokens=512):
@@ -125,43 +72,14 @@ def generate_node_knowledge(model, tokenizer, context, max_new_tokens=512):
 
 [FACT-DENSE ENGLISH PROSE OUTPUT]:"""
 
-    if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-        prompt_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    else:
-        prompt_text = f"<s>[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{user_prompt} [/INST]"
-
-    inputs = tokenizer(prompt_text, return_tensors="pt").to(model.device)
-
-    with torch.no_grad():
-        outputs = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            min_new_tokens=30,
-            do_sample=False,
-            temperature=0.0,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-            use_cache=True
-        )
-
-    # Decode only generated tokens
-    input_length = inputs.input_ids.shape[1]
-    generated_tokens = outputs[0][input_length:]
-    generated_text = tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
-
-    # Clean special EOS tokens if present
-    generated_text = (
-        generated_text.split("</s>")[0]
-        .split("<|im_end|>")[0]
-        .split("<|endoftext|>")[0]
-        .strip()
+    return generate_chat_response(
+        model,
+        tokenizer,
+        system_prompt,
+        user_prompt,
+        max_new_tokens=max_new_tokens,
+        min_new_tokens=30,
     )
-
-    return generated_text
 
 
 def main():
@@ -174,17 +92,13 @@ def main():
     parser.add_argument("--max_new_tokens", type=int, default=512, help="Max new tokens per node generation")
     args = parser.parse_args()
 
-    # Determine model path
     model_path = args.custom_model_path if args.custom_model_path else MODEL_MAP[args.llm_model]
     model_key = args.llm_model if not args.custom_model_path else sanitize_filename(args.custom_model_path.split('/')[-1])
 
-    # Output paths
     model_output_dir = os.path.join(args.output_dir, model_key)
     os.makedirs(model_output_dir, exist_ok=True)
-
     consolidated_json_path = os.path.join(args.output_dir, f"{model_key}_knowledge_all_nodes.json")
 
-    # Load KB dataset
     if not os.path.exists(args.json_input):
         print(f"❌ Error: Input JSON file '{args.json_input}' not found!")
         sys.exit(1)
@@ -197,7 +111,6 @@ def main():
     total_nodes = len(nodes)
     print(f"📊 Found {total_nodes} nodes in total.")
 
-    # Load Model and Tokenizer
     model, tokenizer = load_llm_and_tokenizer(model_key, model_path, load_in_4bit=args.load_in_4bit)
 
     all_nodes_knowledge = []
@@ -208,10 +121,8 @@ def main():
     for idx, node in enumerate(tqdm(nodes, desc=f"Processing [{model_key}]")):
         kb_id = node.get("kb_id") or node.get("id") or f"node_{idx}"
         safe_kb_id = sanitize_filename(kb_id)
-        txt_filename = f"{safe_kb_id}.txt"
-        txt_filepath = os.path.join(model_output_dir, txt_filename)
+        txt_filepath = os.path.join(model_output_dir, f"{safe_kb_id}.txt")
 
-        # Check if already processed (Resume Logic)
         if os.path.exists(txt_filepath) and os.path.getsize(txt_filepath) > 20:
             with open(txt_filepath, "r", encoding="utf-8") as f_exist:
                 kn_text = f_exist.read().strip()
@@ -219,13 +130,11 @@ def main():
         else:
             context = build_node_context(node)
             kn_text = generate_node_knowledge(model, tokenizer, context, max_new_tokens=args.max_new_tokens)
-
-            # Save individual node TXT file
             with open(txt_filepath, "w", encoding="utf-8") as f_out:
                 f_out.write(kn_text)
             generated_count += 1
 
-        node_record = {
+        all_nodes_knowledge.append({
             "index": idx,
             "id": node.get("id"),
             "kb_id": kb_id,
@@ -234,11 +143,9 @@ def main():
             "type": node.get("type"),
             "parent_id": node.get("parent_id"),
             "llm_model": model_key,
-            "llm_knowledge_en": kn_text
-        }
-        all_nodes_knowledge.append(node_record)
+            "llm_knowledge_en": kn_text,
+        })
 
-    # Save consolidated JSON file for this LLM type
     print(f"\n💾 Saving consolidated JSON to '{consolidated_json_path}'...")
     with open(consolidated_json_path, "w", encoding="utf-8") as f_json:
         json.dump({
@@ -246,16 +153,16 @@ def main():
             "llm_model": model_key,
             "llm_model_path": model_path,
             "total_nodes": len(all_nodes_knowledge),
-            "nodes_knowledge": all_nodes_knowledge
+            "nodes_knowledge": all_nodes_knowledge,
         }, f_json, ensure_ascii=False, indent=2)
 
-    print(f"\n✅ ==================== EXTRACTION COMPLETED ====================")
+    print("\n✅ ==================== EXTRACTION COMPLETED ====================")
     print(f"✅ LLM Model           : {model_key}")
     print(f"📁 Node TXT Folder     : {model_output_dir}")
     print(f"📄 Consolidated JSON   : {consolidated_json_path}")
     print(f"⏩ Skipped (Resumed)   : {skipped_count} nodes")
     print(f"✨ Newly Generated     : {generated_count} nodes")
-    print(f"=================================================================\n")
+    print("=================================================================\n")
 
 
 if __name__ == "__main__":

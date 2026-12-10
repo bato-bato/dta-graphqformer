@@ -34,7 +34,7 @@ class GraphLLM(torch.nn.Module):
             "device_map": "auto",
             "revision": "main",
         }
-        if gpu_count > 0:
+        if gpu_count > 0 and getattr(args, 'max_memory', None):
             kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
 
         self.tokenizer = AutoTokenizer.from_pretrained(args.llm_model_path, use_fast=False, revision=kwargs["revision"])
@@ -93,13 +93,14 @@ class GraphLLM(torch.nn.Module):
             num_heads=args.gnn_num_heads,
         ).to(self.model.device)
 
+        self.word_embedding = self.model.get_input_embeddings()
+        llm_dim = self.word_embedding.embedding_dim if hasattr(self.word_embedding, 'embedding_dim') else 4096
+
         self.projector = nn.Sequential(
             nn.Linear(args.gnn_hidden_dim, 2048),
-            nn.Sigmoid(),
-            nn.Linear(2048, 4096),
-        ).to(self.model.device)
-
-        self.word_embedding = self.model.model.get_input_embeddings()
+            nn.GELU(),
+            nn.Linear(2048, llm_dim),
+        ).to(self.word_embedding.weight.device)
 
     @property
     def device(self):
@@ -116,12 +117,12 @@ class GraphLLM(torch.nn.Module):
             return contextlib.nullcontext()
 
     def encode_graphs(self, samples):
-        graphs = samples['graph']
-        graphs = graphs.to(self.model.device)
+        batch_size = len(samples['id'])
+        graphs = samples['graph'].to(self.word_embedding.weight.device)
         n_embeds, _ = self.graph_encoder(graphs.x, graphs.edge_index.long(), graphs.edge_attr)
 
         # mean pooling
-        g_embeds = scatter(n_embeds, graphs.batch, dim=0, reduce='mean')
+        g_embeds = scatter(n_embeds, graphs.batch, dim=0, reduce='mean', dim_size=batch_size)
 
         return g_embeds
 

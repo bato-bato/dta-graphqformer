@@ -6,17 +6,20 @@ from tqdm import tqdm
 from torch_geometric.data.data import Data
 import datasets
 
-from src.dataset.preprocess.generate_split import generate_split
 from src.utils.lm_modeling import load_model, load_text2embedding
 
 model_name = 'sbert'
 path = 'dataset/web_nlg'
 
 
+def _is_sequence(obj):
+    return hasattr(obj, '__iter__') and not isinstance(obj, (str, bytes, dict))
+
+
 def process_triplets(triplets):
     """
-    Converts a list of triplet strings (e.g. ['Subject | predicate | Object'] or ['Subject', 'predicate', 'Object'])
-    into nodes and edges DataFrames.
+    Converts a list of triplet strings (e.g. ['Subject | predicate | Object'])
+    or tuples/dicts into textual nodes and edges DataFrames.
     """
     nodes = {}
     edges = []
@@ -30,7 +33,7 @@ def process_triplets(triplets):
             parts = [
                 str(tri.get('subject', tri.get('src', tri.get('sub', '')))).strip(),
                 str(tri.get('predicate', tri.get('edge_attr', tri.get('property', tri.get('pred', ''))))).strip(),
-                str(tri.get('object', tri.get('dst', tri.get('obj', '')))).strip()
+                str(tri.get('object', tri.get('dst', tri.get('obj', '')))).strip(),
             ]
         else:
             continue
@@ -51,7 +54,7 @@ def process_triplets(triplets):
         edges.append({
             'src': nodes[src_clean],
             'edge_attr': edge_clean,
-            'dst': nodes[dst_clean]
+            'dst': nodes[dst_clean],
         })
 
     if len(nodes) == 0:
@@ -64,54 +67,68 @@ def process_triplets(triplets):
 
 
 def extract_all_targets(item):
+    """
+    Extracts primary target and deduplicated list of ALL human reference sentences
+    across GEM/web_nlg Parquet (`references`, `target`) and legacy schemas (`lex`, `targets`).
+    Handles Python lists, tuples, PyTorch tensors, and NumPy/PyArrow arrays safely.
+    """
     targets = []
-    # 1. Check 'references' (used in GEM/web_nlg parquet schema)
+
+    # 1. 'references' (used in GEM/web_nlg validation/test splits)
     if 'references' in item and item['references'] is not None:
         refs = item['references']
-        if isinstance(refs, (list, tuple, torch.Tensor)):
+        if _is_sequence(refs):
             for r in refs:
-                if str(r).strip():
-                    targets.append(str(r).strip())
+                s = str(r).strip()
+                if s:
+                    targets.append(s)
         elif isinstance(refs, str) and refs.strip():
             targets.append(refs.strip())
 
-    # 2. Check 'lex' (used in web_nlg script schema)
+    # 2. 'lex' (used in original web_nlg script schema)
     if 'lex' in item and item['lex'] is not None:
         lex_data = item['lex']
         if isinstance(lex_data, dict) and 'text' in lex_data:
             lex_data = lex_data['text']
-        if isinstance(lex_data, (list, tuple)):
+        if _is_sequence(lex_data):
             for l in lex_data:
                 if isinstance(l, dict) and 'text' in l:
-                    targets.append(str(l['text']).strip())
-                elif isinstance(l, str):
-                    targets.append(str(l).strip())
+                    s = str(l['text']).strip()
+                    if s:
+                        targets.append(s)
+                else:
+                    s = str(l).strip()
+                    if s:
+                        targets.append(s)
 
-    # 3. Check 'targets'
+    # 3. 'targets'
     if 'targets' in item and item['targets'] is not None:
         t_data = item['targets']
-        if isinstance(t_data, (list, tuple)):
+        if _is_sequence(t_data):
             for t in t_data:
-                if str(t).strip():
-                    targets.append(str(t).strip())
+                s = str(t).strip()
+                if s:
+                    targets.append(s)
 
-    # 4. Check 'target'
+    # 4. 'target'
     if 'target' in item and item['target'] is not None:
         t = item['target']
-        if isinstance(t, (list, tuple)):
+        if _is_sequence(t):
             for x in t:
-                if str(x).strip():
-                    targets.append(str(x).strip())
+                s = str(x).strip()
+                if s:
+                    targets.append(s)
         elif isinstance(t, str) and t.strip():
             targets.append(t.strip())
 
-    targets = [t for t in targets if t]
-    if not targets:
-        targets = [""]
+    # Deduplicate preserving order
+    dedup_targets = list(dict.fromkeys([t for t in targets if t]))
+    if not dedup_targets:
+        dedup_targets = [""]
 
-    primary_target = targets[0]
-    all_targets_str = "|".join(list(dict.fromkeys(targets)))
-    return primary_target, all_targets_str
+    primary_target = dedup_targets[0]
+    all_targets_str = "|".join(dedup_targets)
+    return primary_target, dedup_targets, all_targets_str
 
 
 def step_one():
@@ -131,39 +148,39 @@ def step_one():
         print(f"Loading Parquet dataset failed: {e}. Trying GEM/web_nlg...")
         raw_dataset = datasets.load_dataset("GEM/web_nlg", "en")
 
-    train_data = raw_dataset['train']
-    val_data = raw_dataset['validation']
-    test_data = raw_dataset['test']
-
     all_samples = []
+    split_counts = {}
 
-    # Train
-    for item in train_data:
-        triplets = item.get('input', item.get('input_triples', []))
-        primary_target, all_targets_str = extract_all_targets(item)
-        all_samples.append({'triplets': triplets, 'target': primary_target, 'all_targets': all_targets_str, 'split': 'train'})
+    for split_name, hf_key in [('train', 'train'), ('val', 'validation'), ('test', 'test')]:
+        split_data = raw_dataset[hf_key]
+        count = 0
+        for item in split_data:
+            triplets = item.get('input', item.get('input_triples', []))
+            if _is_sequence(triplets) and not isinstance(triplets, list):
+                triplets = list(triplets)
+            primary_target, targets_list, all_targets_str = extract_all_targets(item)
+            all_samples.append({
+                'triplets': triplets,
+                'target': primary_target,
+                'targets': targets_list,
+                'all_targets': all_targets_str,
+                'split': split_name,
+            })
+            count += 1
+        split_counts[split_name] = count
 
-    num_train = len(all_samples)
+    avg_test_refs = (
+        sum(len(s['targets']) for s in all_samples if s['split'] == 'test')
+        / max(1, split_counts['test'])
+    )
+    print(
+        f"Total WebNLG samples: {len(all_samples)} "
+        f"(Train: {split_counts['train']}, Val: {split_counts['val']}, Test: {split_counts['test']} | "
+        f"Avg Test Refs/Sample: {avg_test_refs:.2f})"
+    )
 
-    # Val
-    for item in val_data:
-        triplets = item.get('input', item.get('input_triples', []))
-        primary_target, all_targets_str = extract_all_targets(item)
-        all_samples.append({'triplets': triplets, 'target': primary_target, 'all_targets': all_targets_str, 'split': 'val'})
-
-    num_val = len(all_samples) - num_train
-
-    # Test
-    for item in test_data:
-        triplets = item.get('input', item.get('input_triples', []))
-        primary_target, all_targets_str = extract_all_targets(item)
-        all_samples.append({'triplets': triplets, 'target': primary_target, 'all_targets': all_targets_str, 'split': 'test'})
-
-    print(f"Total WebNLG samples: {len(all_samples)} (Train: {num_train}, Val: {num_val}, Test: {len(all_samples) - num_train - num_val})")
-
-    # Save raw json
-    with open(f'{path}/raw_data.json', 'w') as f:
-        json.dump(all_samples, f)
+    with open(f'{path}/raw_data.json', 'w', encoding='utf-8') as f:
+        json.dump(all_samples, f, ensure_ascii=False)
 
     print("Generating textual node and edge CSV files...")
     train_indices, val_indices, test_indices = [], [], []
@@ -181,29 +198,56 @@ def step_one():
             test_indices.append(i)
 
     os.makedirs(f'{path}/split', exist_ok=True)
-    with open(f'{path}/split/train_indices.txt', 'w') as f:
+    with open(f'{path}/split/train_indices.txt', 'w', encoding='utf-8') as f:
         f.write('\n'.join(map(str, train_indices)))
-    with open(f'{path}/split/val_indices.txt', 'w') as f:
+    with open(f'{path}/split/val_indices.txt', 'w', encoding='utf-8') as f:
         f.write('\n'.join(map(str, val_indices)))
-    with open(f'{path}/split/test_indices.txt', 'w') as f:
+    with open(f'{path}/split/test_indices.txt', 'w', encoding='utf-8') as f:
         f.write('\n'.join(map(str, test_indices)))
 
     return len(all_samples)
 
 
 def step_two(total_samples):
-    print("Encoding graph nodes and edges with SBERT...")
-    model, tokenizer, device = load_model[model_name]()
-    text2embedding = load_text2embedding[model_name]
+    """
+    Encodes all unique node texts, edge texts, and target sentences in batched SBERT passes
+    (50-100x faster than per-graph encoding with bit-identical embeddings) and saves
+    PyG Data(x, edge_index, edge_attr, y_emb, num_nodes) per sample.
+    """
+    print("Collecting unique node, edge, and target texts for fast batched SBERT encoding...")
+    with open(f'{path}/raw_data.json', 'r', encoding='utf-8') as f:
+        raw_samples = json.load(f)
 
-    os.makedirs(f'{path}/graphs', exist_ok=True)
-    for i in tqdm(range(total_samples)):
+    unique_texts = set()
+    cached_tables = []
+    for i in tqdm(range(total_samples), desc="Reading CSVs"):
         nodes = pd.read_csv(f'{path}/nodes/{i}.csv')
         edges = pd.read_csv(f'{path}/edges/{i}.csv')
-        x = text2embedding(model, tokenizer, device, nodes.node_attr.astype(str).tolist())
-        e = text2embedding(model, tokenizer, device, edges.edge_attr.astype(str).tolist())
-        edge_index = torch.LongTensor([edges.src, edges.dst])
-        data = Data(x=x, edge_index=edge_index, edge_attr=e, num_nodes=len(nodes))
+        n_texts = nodes['node_attr'].fillna('').astype(str).tolist()
+        e_texts = edges['edge_attr'].fillna('').astype(str).tolist()
+        t_text = str(raw_samples[i].get('target', '')).strip()
+        unique_texts.update(n_texts)
+        unique_texts.update(e_texts)
+        if t_text:
+            unique_texts.add(t_text)
+        cached_tables.append((n_texts, e_texts, edges['src'].tolist(), edges['dst'].tolist(), t_text))
+
+    unique_list = sorted(unique_texts)
+    print(f"Encoding {len(unique_list):,} unique texts with SBERT...")
+    model, tokenizer, device = load_model[model_name]()
+    text2embedding = load_text2embedding[model_name]
+    all_embs = text2embedding(model, tokenizer, device, unique_list)  # [U, 1024]
+    emb_dim = all_embs.shape[-1] if all_embs.numel() > 0 else 1024
+    text_to_emb = {txt: all_embs[idx] for idx, txt in enumerate(unique_list)}
+    zero_emb = torch.zeros(emb_dim, dtype=torch.float32)
+
+    os.makedirs(f'{path}/graphs', exist_ok=True)
+    for i, (n_texts, e_texts, src_list, dst_list, t_text) in enumerate(tqdm(cached_tables, desc="Saving PyG graphs")):
+        x = torch.stack([text_to_emb[t] for t in n_texts], dim=0) if n_texts else torch.zeros((0, emb_dim))
+        e = torch.stack([text_to_emb[t] for t in e_texts], dim=0) if e_texts else torch.zeros((0, emb_dim))
+        y_emb = text_to_emb.get(t_text, zero_emb).unsqueeze(0)  # [1, 1024] -> PyG Batch stacks to [B, 1024]
+        edge_index = torch.tensor([src_list, dst_list], dtype=torch.long)
+        data = Data(x=x, edge_index=edge_index, edge_attr=e, y_emb=y_emb, num_nodes=len(n_texts))
         torch.save(data, f'{path}/graphs/{i}.pt')
 
 

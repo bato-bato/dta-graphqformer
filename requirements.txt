@@ -1,0 +1,28 @@
+# Core Deep Learning & Graph ML (install torch + PyG matching your CUDA version)
+torch>=2.1.0
+torch-geometric>=2.4.0
+torch-scatter>=2.1.2
+
+# LLMs, VLMs & Parameter-Efficient Fine-Tuning
+transformers>=4.46.0
+accelerate>=0.34.0
+peft>=0.13.0
+bitsandbytes>=0.43.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+
+# Datasets, Retrieval & Metrics
+datasets>=2.20.0
+pandas>=2.0.0
+numpy>=1.24.0
+scipy>=1.11.0
+scikit-learn>=1.3.0
+pcst-fast>=1.0.10
+sacrebleu>=2.4.0
+gensim>=4.3.0
+ogb>=1.3.6
+
+# Logging & Web Extraction Utilities
+wandb>=0.17.0
+tqdm>=4.66.0
+beautifulsoup4>=4.12.0

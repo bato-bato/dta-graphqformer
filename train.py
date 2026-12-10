@@ -1,166 +1,273 @@
 import os
 import math
-import wandb
+import random
 import gc
-from tqdm import tqdm
-import torch
 import json
+import wandb
+import torch
 import pandas as pd
+from tqdm import tqdm
 from torch.utils.data import DataLoader
 from torch.nn.utils import clip_grad_norm_
 
 from src.model import load_model, llama_model_path
 from src.dataset import load_dataset
-from src.utils.evaluate import eval_funcs
+from src.utils.evaluate import eval_funcs, compute_webnlg_metrics_from_pairs
 from src.config import parse_args_llama
-from src.utils.ckpt import _save_checkpoint, _reload_best_model
+from src.utils.ckpt import (
+    _save_checkpoint,
+    _reload_best_model,
+    _resume_checkpoint,
+    find_stage1_checkpoint,
+    get_checkpoint_path,
+    get_prediction_path,
+    get_stage1_canonical_path,
+)
 from src.utils.collate import collate_fn
 from src.utils.seed import seed_everything
 from src.utils.lr_schedule import adjust_learning_rate
 
 
+def _cleanup_cuda():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, 'reset_peak_memory_stats'):
+            torch.cuda.reset_peak_memory_stats()
+
+
+def _build_dataset(args):
+    if args.dataset == 'web_nlg':
+        kd_cache = (
+            getattr(args, 'teacher_cache', '')
+            if (getattr(args, 'stage', 2) == 2 and getattr(args, 'ablation_mode', 'full') != 'no_kd')
+            else ''
+        )
+        return load_dataset[args.dataset](
+            use_entity_hint=not getattr(args, 'no_entity_hint', False),
+            teacher_cache_path=kd_cache,
+        )
+    return load_dataset[args.dataset]()
+
+
+def _resolve_model_path(args):
+    if getattr(args, 'llm_model_path', ''):
+        return args.llm_model_path
+    if args.llm_model_name not in llama_model_path:
+        raise ValueError(
+            f"Unknown --llm_model_name '{args.llm_model_name}'. "
+            f"Choose from {list(llama_model_path.keys())} or pass --llm_model_path."
+        )
+    return llama_model_path[args.llm_model_name]
+
+
 def main(args):
-
-    # Step 1: Set up wandb
+    # Step 1: Set up wandb & deterministic seeds
     seed = args.seed
-    wandb.init(project=f"{args.project}",
-               name=f"{args.dataset}_{args.model_name}_seed{seed}",
-               config=args)
+    ablation_suffix = f"_{args.ablation_mode}" if args.ablation_mode != 'full' else ""
+    wandb.init(
+        project=f"{args.project}",
+        name=f"{args.dataset}_{args.model_name}_s{args.stage}{ablation_suffix}_seed{seed}",
+        config=vars(args),
+        mode=getattr(args, 'wandb_mode', 'online'),
+    )
 
-    seed_everything(seed=args.seed)
+    seed_everything(seed=seed)
     print(args)
 
-    dataset = load_dataset[args.dataset]()
+    if args.stage == 1 and args.batch_size < 2:
+        raise ValueError(
+            "Stage 1 contrastive alignment pre-training requires --batch_size >= 2 "
+            "(recommended: 16 or 32)."
+        )
+
+    dataset = _build_dataset(args)
     idx_split = dataset.get_idx_split()
 
-    # Step 2: Build Node Classification Dataset
+    # Step 2: Build DataLoaders
     train_dataset = [dataset[i] for i in idx_split['train']]
     val_dataset = [dataset[i] for i in idx_split['val']]
     test_dataset = [dataset[i] for i in idx_split['test']]
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, drop_last=True, pin_memory=True, shuffle=True, collate_fn=collate_fn)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, drop_last=False, pin_memory=True, shuffle=False, collate_fn=collate_fn)
-    test_loader = DataLoader(test_dataset, batch_size=args.eval_batch_size, drop_last=False, pin_memory=True, shuffle=False, collate_fn=collate_fn)
+    # Drop last incomplete batch in Stage 1 so contrastive batch size is never 1
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        drop_last=(args.stage == 1),
+        pin_memory=torch.cuda.is_available(),
+        shuffle=True,
+        collate_fn=collate_fn,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        drop_last=(args.stage == 1),
+        pin_memory=torch.cuda.is_available(),
+        shuffle=False,
+        collate_fn=collate_fn,
+    )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=args.eval_batch_size,
+        drop_last=False,
+        pin_memory=torch.cuda.is_available(),
+        shuffle=False,
+        collate_fn=collate_fn,
+    )
 
     # Step 3: Build Model
-    args.llm_model_path = llama_model_path[args.llm_model_name]
+    args.llm_model_path = _resolve_model_path(args)
     model = load_model[args.model_name](graph_type=dataset.graph_type, args=args, init_prompt=dataset.prompt)
 
-    # Load Stage 1 checkpoint if running Stage 2
-    if args.stage == 2:
-        stage1_file = getattr(args, 'stage1_ckpt', '')
-        if not stage1_file or not os.path.exists(stage1_file):
-            stage1_file = f'{args.output_dir}/{args.dataset}/stage1_{args.llm_model_name}_checkpoint_best.pth'
-        if not os.path.exists(stage1_file):
-            stage1_file = f'{args.output_dir}/{args.dataset}/stage1_checkpoint_best.pth'
+    if args.stage == 1 and not hasattr(model, 'forward_stage1'):
+        raise ValueError(f"Model '{args.model_name}' does not support Stage 1 contrastive pre-training.")
 
-        if os.path.exists(stage1_file):
+    # Load Stage 1 pretrained checkpoint when starting Stage 2 (unless resuming Stage 2 directly)
+    if args.stage == 2 and not (getattr(args, 'resume', False) or getattr(args, 'ckpt_path', '')):
+        stage1_file = find_stage1_checkpoint(args)
+        if stage1_file is not None:
             print(f"\n📥 --- [Stage 2] Loading Stage 1 Pretrained Contrastive Checkpoint: {stage1_file} ---")
             checkpoint = torch.load(stage1_file, map_location='cpu', weights_only=False)
-            if 'model' in checkpoint:
-                checkpoint = checkpoint['model']
+            state = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
             try:
-                model.load_state_dict(checkpoint, strict=False)
-                print("✅ Successfully loaded Stage 1 checkpoint!")
+                missing, unexpected = model.load_state_dict(state, strict=False)
+                print(
+                    f"✅ Successfully loaded Stage 1 checkpoint! "
+                    f"(loaded={len(state) - len(unexpected)}, missing={len(missing)}, unexpected={len(unexpected)})"
+                )
             except Exception as e_load:
                 print(f"⚠️ Warning: Could not load Stage 1 checkpoint due to architecture shape mismatch:\n{e_load}")
-                print("⚠️ Please run Stage 1 for this specific LLM backbone first!")
+                print("⚠️ Please run Stage 1 with matching --llm_model_name / --qformer_hidden_dim / --qformer_num_layers!")
 
-    if getattr(args, 'resume', False) or getattr(args, 'ckpt_path', ''):
-        ckpt_file = args.ckpt_path if getattr(args, 'ckpt_path', '') else f'{args.output_dir}/{args.dataset}/model_name_{args.model_name}_llm_model_name_{args.llm_model_name}_llm_frozen_{args.llm_frozen}_max_txt_len_{args.max_txt_len}_max_new_tokens_{args.max_new_tokens}_gnn_model_name_{args.gnn_model_name}_patience_{args.patience}_num_epochs_{args.num_epochs}_seed{seed}_checkpoint_best.pth'
-        if os.path.exists(ckpt_file):
-            print(f"\n🔄 --- Resuming training from checkpoint: {ckpt_file} ---")
-            from src.utils.ckpt import _reload_model
-            model = _reload_model(model, ckpt_file)
-        else:
-            print(f"⚠️ Warning: Checkpoint file {ckpt_file} not found. Training from scratch.")
-
-    # Step 4 Set Optimizer
+    # Step 4: Set Optimizer
     params = [p for _, p in model.named_parameters() if p.requires_grad]
+    if len(params) == 0:
+        raise RuntimeError("No trainable parameters found! Check --llm_frozen and --ablation_mode.")
+
     optimizer = torch.optim.AdamW(
-        [{'params': params, 'lr': args.lr, 'weight_decay': args.wd}, ],
-        betas=(0.9, 0.95)
+        [{'params': params, 'lr': args.lr, 'weight_decay': args.wd}],
+        betas=(0.9, 0.95),
     )
-    trainable_params, all_param = model.print_trainable_params()
-    print(f"trainable params: {trainable_params} || all params: {all_param} || trainable%: {100 * trainable_params / all_param}")
 
-    print(f"\n🚀 ==================== STARTING TRAINING (STAGE {args.stage}) ====================")
-
-    # Step 5. Training
-    num_training_steps = args.num_epochs * len(train_loader)
-    progress_bar = tqdm(range(num_training_steps))
+    start_epoch = 0
     best_val_loss = float('inf')
     best_epoch = 0
 
-    for epoch in range(args.num_epochs):
+    if getattr(args, 'resume', False) or getattr(args, 'ckpt_path', ''):
+        ckpt_file = args.ckpt_path if getattr(args, 'ckpt_path', '') else get_checkpoint_path(args, is_best=True)
+        if os.path.exists(ckpt_file):
+            print(f"\n🔄 --- Resuming training from checkpoint: {ckpt_file} ---")
+            model, start_epoch, best_val_loss, best_epoch = _resume_checkpoint(model, optimizer, ckpt_file)
+            print(f"🔄 Resumed at epoch {start_epoch} (previous best_val_loss={best_val_loss:.4f} at epoch {best_epoch})")
+        else:
+            print(f"⚠️ Warning: Checkpoint file {ckpt_file} not found. Training from scratch.")
 
+    trainable_params, all_param = model.print_trainable_params()
+    print(f"trainable params: {trainable_params:,} || all params: {all_param:,} || trainable%: {100 * trainable_params / max(1, all_param):.4f}%")
+
+    kd_banner = (
+        f" | KD: {args.kd_loss_type}(λ={args.lambda_kd}, τ={args.kd_temp})"
+        if (args.stage == 2 and getattr(args, 'teacher_cache', '') and args.ablation_mode != 'no_kd' and args.lambda_kd > 0)
+        else ""
+    )
+    print(f"\n🚀 ==================== STARTING TRAINING (STAGE {args.stage} | ABLATION: {args.ablation_mode}{kd_banner}) ====================")
+
+    # Step 5: Training Loop
+    remaining_epochs = max(0, args.num_epochs - start_epoch)
+    num_training_steps = remaining_epochs * len(train_loader)
+    progress_bar = tqdm(range(num_training_steps))
+    global_step = start_epoch * len(train_loader)
+
+    for epoch in range(start_epoch, args.num_epochs):
         model.train()
-        epoch_loss, accum_loss = 0., 0.
+        epoch_loss = 0.0
+        valid_train_steps = 0
+        accum_loss = 0.0
+        micro_steps_in_accum = 0
+        skipped_nan_train = 0
 
         optimizer.zero_grad()
         for step, batch in enumerate(train_loader):
-
+            global_step += 1
             if args.stage == 1:
                 loss = model.forward_stage1(batch)
             else:
                 loss = model(batch)
 
-            if torch.isnan(loss) or torch.isinf(loss):
-                print(f"⚠️ Warning: NaN/Inf Loss detected at step {step + 1}. Skipping batch.")
-                optimizer.zero_grad()
+            # Guard against NaN/Inf BEFORE backward so previously accumulated valid gradients are preserved
+            if not torch.isfinite(loss):
+                skipped_nan_train += 1
+                print(f"⚠️ Warning: Non-finite Train Loss detected at epoch {epoch + 1}, step {step + 1}. Skipping batch.")
+                progress_bar.update(1)
                 continue
 
             loss_scaled = loss / args.grad_steps
             loss_scaled.backward()
 
-            epoch_loss += loss.item()
-            accum_loss += loss.item()
+            loss_val = float(loss.item())
+            epoch_loss += loss_val
+            valid_train_steps += 1
+            accum_loss += loss_val
+            micro_steps_in_accum += 1
 
-            if (step + 1) % args.grad_steps == 0 or (step + 1) == len(train_loader):
-                clip_grad_norm_(params, 0.1)
-                adjust_learning_rate(optimizer.param_groups[0], args.lr, step / len(train_loader) + epoch, args)
+            is_update_step = ((step + 1) % args.grad_steps == 0) or ((step + 1) == len(train_loader))
+            if is_update_step and micro_steps_in_accum > 0:
+                # Re-scale gradients if final window had fewer than grad_steps valid micro-batches
+                if micro_steps_in_accum != args.grad_steps:
+                    scale_fix = float(args.grad_steps) / float(micro_steps_in_accum)
+                    for p in params:
+                        if p.grad is not None:
+                            p.grad.mul_(scale_fix)
+
+                clip_grad_norm_(params, args.max_grad_norm)
+                epoch_progress = (step + 1) / max(1, len(train_loader)) + epoch
+                adjust_learning_rate(optimizer.param_groups[0], args.lr, epoch_progress, args)
                 optimizer.step()
                 optimizer.zero_grad()
 
                 lr = optimizer.param_groups[0]["lr"]
-                wandb.log({'Lr': lr})
-                wandb.log({'Accum Loss': accum_loss / args.grad_steps})
-                accum_loss = 0.
+                wandb.log({
+                    'Lr': lr,
+                    'Accum Loss': accum_loss / micro_steps_in_accum,
+                    'Global Step': global_step,
+                })
+                accum_loss = 0.0
+                micro_steps_in_accum = 0
 
+            # Periodic qualitative monitoring strictly on VALIDATION set (never peek at test_dataset!)
             if (step + 1) % 500 == 0:
-                print(f"\n🔍 --- [Stage {args.stage} | Step {step + 1}/{num_training_steps}] Train Loss: {loss.item():.4f} ---")
-                if args.stage == 2:
+                print(f"\n🔍 --- [Stage {args.stage} | Epoch {epoch + 1} | Step {step + 1}/{len(train_loader)}] Train Loss: {loss_val:.4f} ---")
+                if args.stage == 2 and len(val_dataset) > 0:
                     model.eval()
                     with torch.no_grad():
                         sample_out = model.inference(batch)
-                        print(f"🎯 Mẫu Train (Target) : {sample_out['label'][0]}")
-                        print(f"🤖 Mô hình dịch (Pred): {sample_out['pred'][0]}")
-                    print("-" * 55 + "\n")
+                        print(f"🎯 Train Sample Target: {sample_out['label'][0]}")
+                        print(f"🤖 Train Sample Pred  : {sample_out['pred'][0]}")
+                        print("-" * 55)
 
-                    print(f"\n🧪 ==================== [Step {step + 1}] TRAIN LOSS: {loss.item():.4f} | IN THỬ 10 MẪU TEST (UNSEEN DATA) ====================")
-                    with torch.no_grad():
-                        import random
-                        num_samples = min(10, len(test_dataset))
-                        sample_indices = random.sample(range(len(test_dataset)), num_samples)
-                        for idx_i, test_idx in enumerate(sample_indices):
-                            test_batch = collate_fn([test_dataset[test_idx]])
-                            test_out = model.inference(test_batch)
-                            print(f"[{idx_i + 1}/{num_samples}] Mẫu Test Index #{test_dataset[test_idx]['id']}:")
-                            print(f"  🎯 Target: {test_out['label'][0]}")
-                            print(f"  🤖 Pred  : {test_out['pred'][0]}")
-                            print("-" * 75)
-                    print("=========================================================================================================\n")
+                        num_preview = min(5, len(val_dataset))
+                        preview_indices = random.sample(range(len(val_dataset)), num_preview)
+                        preview_batch = collate_fn([val_dataset[i] for i in preview_indices])
+                        val_out = model.inference(preview_batch)
+                        print(f"🧪 [VALIDATION PREVIEW - {num_preview} Unseen Val Samples]")
+                        for idx_i in range(num_preview):
+                            print(f"  [{idx_i + 1}/{num_preview}] Val ID #{val_out['id'][idx_i]}:")
+                            print(f"    🎯 Target: {val_out['label'][idx_i]}")
+                            print(f"    🤖 Pred  : {val_out['pred'][idx_i]}")
+                        print("-" * 75 + "\n")
                     model.train()
 
             progress_bar.update(1)
 
-        mean_train_loss = epoch_loss / len(train_loader)
-        print(f"\n📈 [Epoch {epoch + 1}/{args.num_epochs}] Train Loss Trung Bình: {mean_train_loss:.4f}")
-        wandb.log({'Train Loss (Epoch Mean)': mean_train_loss})
+        mean_train_loss = epoch_loss / valid_train_steps if valid_train_steps > 0 else float('inf')
+        print(
+            f"\n📈 [Epoch {epoch + 1}/{args.num_epochs}] "
+            f"Mean Train Loss: {mean_train_loss:.4f} (valid_batches={valid_train_steps}, skipped_nan={skipped_nan_train})"
+        )
 
-        val_loss = 0.
+        # Validation Pass (no arbitrary loss > 25 dropping; true mean loss comparison)
+        val_loss_sum = 0.0
         valid_val_steps = 0
-        eval_output = []
+        skipped_nan_val = 0
         model.eval()
         with torch.no_grad():
             for step, batch in enumerate(val_loader):
@@ -169,107 +276,138 @@ def main(args):
                 else:
                     loss = model(batch)
 
-                if torch.isnan(loss) or torch.isinf(loss) or loss.item() > 25.0:
+                if not torch.isfinite(loss):
+                    skipped_nan_val += 1
                     continue
 
-                val_loss += loss.item()
+                val_loss_sum += float(loss.item())
                 valid_val_steps += 1
 
                 if step == 0 and args.stage == 2:
                     sample_out = model.inference(batch)
-                    print(f"\n🧪 --- [Epoch {epoch + 1} VALIDATION - Dữ liệu MỚI chưa từng thấy (Unseen Data)] ---")
-                    print(f"🎯 Nhãn đúng (Target) : {sample_out['label'][0]}")
-                    print(f"🤖 Mô hình dịch (Pred): {sample_out['pred'][0]}")
+                    print(f"\n🧪 --- [Epoch {epoch + 1} VALIDATION Sample] ---")
+                    print(f"🎯 Target: {sample_out['label'][0]}")
+                    print(f"🤖 Pred  : {sample_out['pred'][0]}")
                     print("=" * 70 + "\n")
 
-        # Calculate Overfitting Ratio and Val Multi-Ref BLEU-4
-        mean_val_loss = val_loss / max(1, valid_val_steps)
-        overfit_ratio = mean_val_loss / max(1e-5, mean_train_loss)
+        mean_val_loss = val_loss_sum / valid_val_steps if valid_val_steps > 0 else float('inf')
+        overfit_ratio = mean_val_loss / max(1e-5, mean_train_loss) if math.isfinite(mean_val_loss) and math.isfinite(mean_train_loss) else float('inf')
         is_overfitting = overfit_ratio > 1.5
 
-        val_bleu_str = "N/A (Stage 1)"
-        if args.stage == 2:
-            model.eval()
-            with torch.no_grad():
-                val_bleu_scores = []
-                num_val_eval = min(100, len(val_dataset))
-                from src.utils.evaluate import _multi_ref_sentence_bleu
-                for v_idx in range(num_val_eval):
-                    v_item = val_dataset[v_idx]
-                    v_batch = collate_fn([v_item])
-                    v_out = model.inference(v_batch)
-                    p_clean = str(v_out['pred'][0]).strip().lower().replace(',', ' ').replace('.', ' ').split()
-                    raw_refs = str(v_item.get('all_labels', v_item['label'])).split('|')
-                    refs_toks = [str(r).strip().lower().replace(',', ' ').replace('.', ' ').split() for r in raw_refs if str(r).strip()]
-                    val_bleu_scores.append(_multi_ref_sentence_bleu(refs_toks, p_clean))
-                val_bleu = sum(val_bleu_scores) / max(1, len(val_bleu_scores))
-                val_bleu_str = f"{val_bleu:.2f} %"
-                wandb.log({'Val Multi-Ref BLEU-4': val_bleu})
-
-        print(f"📊 ==================== [EPOCH {epoch + 1}/{args.num_epochs} OVERFIT MONITORING DASHBOARD] ====================")
-        print(f"📉 Train Loss (Mean)     : {mean_train_loss:.4f}")
-        print(f"🧪 Val Loss   (Mean)     : {mean_val_loss:.4f}")
-        print(f"⚠️ Overfitting Ratio     : {overfit_ratio:.2f} {'🔴 (CẢNH BÁO OVERFIT)' if is_overfitting else '🟢 (AN TOÀN)'}")
-        print(f"🔥 Val Multi-Ref BLEU-4  : {val_bleu_str}")
-        print(f"=========================================================================================================\n")
-
-        wandb.log({
+        val_metrics_str = "N/A"
+        log_payload = {
+            'Epoch': epoch + 1,
             'Train Loss (Epoch Mean)': mean_train_loss,
             'Val Loss (Epoch Mean)': mean_val_loss,
             'Overfit Ratio (Val/Train)': overfit_ratio,
-        })
+            'Skipped NaN Train Batches': skipped_nan_train,
+            'Skipped NaN Val Batches': skipped_nan_val,
+        }
 
-        if not math.isnan(val_loss) and val_loss < best_val_loss:
-            best_val_loss = val_loss
-            _save_checkpoint(model, optimizer, epoch, args, is_best=True)
+        # Batched Corpus Multi-Ref BLEU-4 & ROUGE-L on validation set (WebNLG Stage 2 only)
+        if args.stage == 2 and args.dataset == 'web_nlg' and len(val_dataset) > 0:
+            max_val = getattr(args, 'val_eval_samples', 200)
+            val_eval_subset = val_dataset if (max_val <= 0 or max_val >= len(val_dataset)) else val_dataset[:max_val]
+            val_eval_loader = DataLoader(
+                val_eval_subset,
+                batch_size=args.eval_batch_size,
+                drop_last=False,
+                shuffle=False,
+                collate_fn=collate_fn,
+            )
+            val_preds, val_refs_list = [], []
+            with torch.no_grad():
+                for v_batch in val_eval_loader:
+                    v_out = model.inference(v_batch)
+                    val_preds.extend(v_out['pred'])
+                    raw_all_labels = v_out.get('all_labels', v_out['label'])
+                    for ref_entry in raw_all_labels:
+                        if isinstance(ref_entry, list):
+                            refs = [str(r).strip() for r in ref_entry if str(r).strip()]
+                        else:
+                            refs = [r.strip() for r in str(ref_entry).split('|') if r.strip()]
+                        val_refs_list.append(refs if refs else [""])
+
+            val_metrics = compute_webnlg_metrics_from_pairs(val_preds, val_refs_list)
+            val_metrics_str = (
+                f"Corpus BLEU-4: {val_metrics['corpus_bleu4']:.2f} | "
+                f"ROUGE-L: {val_metrics['rouge_l']:.2f} | "
+                f"chrF: {val_metrics['chrf']:.2f} (n={len(val_preds)})"
+            )
+            log_payload['Val Corpus BLEU-4'] = val_metrics['corpus_bleu4']
+            log_payload['Val ROUGE-L'] = val_metrics['rouge_l']
+            log_payload['Val chrF'] = val_metrics['chrf']
+
+        print(f"📊 ==================== [EPOCH {epoch + 1}/{args.num_epochs} MONITORING DASHBOARD] ====================")
+        print(f"📉 Train Loss (Mean) : {mean_train_loss:.4f}")
+        print(f"🧪 Val Loss   (Mean) : {mean_val_loss:.4f} (valid_batches={valid_val_steps}, skipped_nan={skipped_nan_val})")
+        print(f"⚠️ Overfit Ratio     : {overfit_ratio:.2f} {'🔴 (WARNING)' if is_overfitting else '🟢 (OK)'}")
+        print(f"🔥 Val Generation    : {val_metrics_str}")
+        print("==============================================================================================\n")
+
+        wandb.log(log_payload)
+
+        # Compare MEAN validation loss (never sum!) to prevent NaN-skipped epochs from looking falsely better
+        if math.isfinite(mean_val_loss) and mean_val_loss < best_val_loss:
+            best_val_loss = mean_val_loss
             best_epoch = epoch
+            _save_checkpoint(
+                model,
+                optimizer,
+                epoch,
+                args,
+                is_best=True,
+                best_val_loss=best_val_loss,
+                best_epoch=best_epoch,
+            )
 
-        print(f'Epoch {epoch} Val Loss {val_loss} Best Val Loss {best_val_loss} Best Epoch {best_epoch}')
+        print(f'Epoch {epoch} | Mean Val Loss: {mean_val_loss:.4f} | Best Mean Val Loss: {best_val_loss:.4f} | Best Epoch: {best_epoch}')
 
         if epoch - best_epoch >= args.patience:
             print(f'Early stop at epoch {epoch}')
             break
 
-    torch.cuda.empty_cache()
-    torch.cuda.reset_max_memory_allocated()
+    _cleanup_cuda()
 
     if args.stage == 1:
+        canonical_s1 = get_stage1_canonical_path(args)
         print("\n🎉 ========================================================================================================")
         print("🎉 STAGE 1 (CONTRASTIVE ALIGNMENT PRE-TRAINING) COMPLETE!")
-        print(f"💾 Saved canonical Stage 1 pretrained weights to: {args.output_dir}/{args.dataset}/stage1_checkpoint_best.pth")
+        print(f"💾 Saved canonical Stage 1 pretrained weights to: {canonical_s1}")
         print("👉 Run Stage 2 command now to fine-tune LLM text generation:")
-        print(f"   python train.py --dataset {args.dataset} --model_name {args.model_name} --llm_model_name {args.llm_model_name} --stage 2 --num_epochs 5 --batch_size 1 --grad_steps 8")
+        print(
+            f"   python train.py --dataset {args.dataset} --model_name {args.model_name} "
+            f"--llm_model_name {args.llm_model_name} --stage 2 --stage1_ckpt {canonical_s1} "
+            f"--num_epochs 5 --batch_size 4 --grad_steps 4 --lr 2e-5"
+        )
         print("========================================================================================================\n")
         return
 
-    # Step 5. Evaluating (Stage 2 Only)
+    # Step 6: Final Test Evaluation (Stage 2 Only - First and ONLY touch of test_dataset)
     os.makedirs(f'{args.output_dir}/{args.dataset}', exist_ok=True)
-    path = f'{args.output_dir}/{args.dataset}/model_name_{args.model_name}_llm_model_name_{args.llm_model_name}_llm_frozen_{args.llm_frozen}_max_txt_len_{args.max_txt_len}_max_new_tokens_{args.max_new_tokens}_gnn_model_name_{args.gnn_model_name}_patience_{args.patience}_num_epochs_{args.num_epochs}_seed{seed}.csv'
-    print(f'path: {path}')
+    path = get_prediction_path(args)
+    print(f'Saving test predictions to: {path}')
 
     model = _reload_best_model(model, args)
     model.eval()
     progress_bar_test = tqdm(range(len(test_loader)))
-    with open(path, "w") as f:
-        for step, batch in enumerate(test_loader):
+    with open(path, "w", encoding="utf-8") as f:
+        for _, batch in enumerate(test_loader):
             with torch.no_grad():
                 output = model.inference(batch)
                 df = pd.DataFrame(output)
                 for _, row in df.iterrows():
-                    f.write(json.dumps(dict(row)) + "\n")
+                    f.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
             progress_bar_test.update(1)
 
-    # Step 6. Post-processing & compute metrics
-    acc = eval_funcs[args.dataset](path)
-    print(f'Test Acc {acc}')
-    wandb.log({'Test Acc': acc})
+    # Step 7: Post-processing & compute standardized test metrics
+    test_metric = eval_funcs[args.dataset](path)
+    print(f'Test Primary Metric ({args.dataset}): {test_metric}')
+    wandb.log({'Test Metric': test_metric})
 
 
 if __name__ == "__main__":
-
     args = parse_args_llama()
-
     main(args)
-    torch.cuda.empty_cache()
-    torch.cuda.reset_max_memory_allocated()
+    _cleanup_cuda()
     gc.collect()
