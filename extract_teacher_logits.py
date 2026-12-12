@@ -31,6 +31,13 @@ except ImportError:
         return iterable
 
 
+def _split_camel(text):
+    s = str(text).strip().replace("_", " ")
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def format_explicit_triplets_text(triplets):
     """Formats raw WebNLG triplets into crisp, explicit human-readable Knowledge Graph lines."""
     lines = []
@@ -48,7 +55,7 @@ def format_explicit_triplets_text(triplets):
         else:
             continue
         if len(parts) >= 3:
-            lines.append(f"- ({parts[0]}) --[{parts[1]}]--> ({parts[2]})")
+            lines.append(f"- ({parts[0]}) --[{_split_camel(parts[1])}]--> ({parts[2]})")
     return "\n".join(lines) if lines else "- (empty)"
 
 
@@ -325,6 +332,9 @@ def evaluate_privileged_teacher(model, tokenizer, raw_data, test_indices, prefix
     from src.utils.evaluate import get_accuracy_web_nlg
 
     print(f"\n🧪 Evaluating Privileged Teacher on WebNLG Test Split ({len(test_indices)} samples)...")
+    os.makedirs(args.output_dir, exist_ok=True)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     model.eval()
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = True
@@ -358,8 +368,11 @@ def evaluate_privileged_teacher(model, tokenizer, raw_data, test_indices, prefix
             }
             if args.num_beams > 1:
                 gen_kwargs["num_beams"] = args.num_beams
-                gen_kwargs["no_repeat_ngram_size"] = 3
                 gen_kwargs["early_stopping"] = True
+            # Note: NEVER enable no_repeat_ngram_size=3 on input_ids prompts, as it bans
+            # copying 3-digit numbers and multi-subword entity names from the prompt!
+            if getattr(args, "no_repeat_ngram_size", 0) > 0:
+                gen_kwargs["no_repeat_ngram_size"] = args.no_repeat_ngram_size
 
             with torch.no_grad():
                 with torch.amp.autocast("cuda", dtype=compute_dtype) if device.type == "cuda" else _nullcontext():
@@ -522,10 +535,13 @@ def main():
 
     # Optional Upper-Bound Teacher test evaluation
     parser.add_argument("--eval_teacher", action="store_true", help="Evaluate Privileged Teacher on WebNLG test set (paper upper-bound row)")
+    parser.add_argument("--eval_only", action="store_true", help="Only evaluate Teacher on test split without re-extracting Top-K cache")
     parser.add_argument("--eval_batch_size", type=int, default=16)
     parser.add_argument("--num_beams", type=int, default=4)
+    parser.add_argument("--no_repeat_ngram_size", type=int, default=0, help="Default 0 (disabled) to avoid blocking prompt entity/number copying")
     args = parser.parse_args()
 
+    os.makedirs(args.output_dir, exist_ok=True)
     seed_everything(args.seed)
     model_path = args.teacher_model_path or llama_model_path.get(args.teacher_model_name)
     if not model_path:
@@ -548,16 +564,17 @@ def main():
             prefix_ids, suffix_ids, eos_ids, quant_mode, compute_dtype, args,
         )
 
-    if args.eval_teacher:
+    if args.eval_teacher or args.eval_only:
         evaluate_privileged_teacher(
             model, tokenizer, raw_data, splits["test"],
             prefix_ids, suffix_ids, stop_ids, compute_dtype, args,
         )
 
-    extract_offline_topk_cache(
-        model, tokenizer, raw_data, splits["train"],
-        prefix_ids, suffix_ids, eos_ids, compute_dtype, args, model_path,
-    )
+    if not args.eval_only:
+        extract_offline_topk_cache(
+            model, tokenizer, raw_data, splits["train"],
+            prefix_ids, suffix_ids, eos_ids, compute_dtype, args, model_path,
+        )
 
     import torch
     if torch.cuda.is_available():

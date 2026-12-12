@@ -21,6 +21,7 @@ def _build_run_stem(args):
     ablation = getattr(args, 'ablation_mode', 'full')
     ablation_tag = f"_ablation_{ablation}" if ablation and ablation != 'full' else ""
     hint_tag = "_nohint" if getattr(args, 'no_entity_hint', False) else ""
+    desc_tag = "_desc" if getattr(args, 'include_desc', False) else ""
     kd_active = bool(getattr(args, 'teacher_cache', '')) and ablation != 'no_kd' and getattr(args, 'lambda_kd', 0.0) > 0
     kd_tag = f"_kd_{getattr(args, 'kd_loss_type', 'jsd')}" if kd_active else ""
     return (
@@ -33,7 +34,7 @@ def _build_run_stem(args):
         f"_patience_{args.patience}"
         f"_num_epochs_{args.num_epochs}"
         f"_seed{args.seed}"
-        f"{kd_tag}{ablation_tag}{hint_tag}"
+        f"{kd_tag}{ablation_tag}{hint_tag}{desc_tag}"
     )
 
 

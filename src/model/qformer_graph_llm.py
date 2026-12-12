@@ -5,7 +5,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-from torch_scatter import scatter
+try:
+    from torch_scatter import scatter
+except ImportError:
+    from torch_geometric.utils import scatter
 from src.model.gnn import load_gnn_model
 from src.utils.kd_loss import compute_topk_kd_loss_torch
 from peft import (
@@ -302,6 +305,7 @@ class QFormerGraphLLM(torch.nn.Module):
         self.lambda_kd = getattr(args, 'lambda_kd', 0.5)
         self.kd_temp = getattr(args, 'kd_temp', 2.0)
         self.kd_loss_type = getattr(args, 'kd_loss_type', 'jsd')
+        self.include_desc = getattr(args, 'include_desc', False)
         self.ablation_mode = getattr(args, 'ablation_mode', 'full')
         self._warned_mrope_fallback = False
         self._kd_alignment_logged = False
@@ -692,12 +696,23 @@ class QFormerGraphLLM(torch.nn.Module):
         div_loss = self.compute_diversity_loss(q_latent)
         return itc_loss + self.lambda_div * div_loss
 
+    def _build_user_texts(self, samples):
+        questions = samples["question"]
+        if not self.include_desc or "desc" not in samples:
+            return questions
+        descs = samples["desc"]
+        merged = []
+        for d, q in zip(descs, questions):
+            d_str = str(d).strip()
+            merged.append(f"{d_str}\n\n{q}" if d_str else str(q))
+        return merged
+
     def forward(self, samples):
         device = self._embed_device
         emb_dtype = self.word_embedding.weight.dtype
         batch_size = len(samples['id'])
 
-        questions = self.tokenizer(samples["question"], add_special_tokens=False)
+        questions = self.tokenizer(self._build_user_texts(samples), add_special_tokens=False)
         labels = self.tokenizer(samples["label"], add_special_tokens=False)
 
         prefix_embeds = self.word_embedding(torch.tensor(self.prefix_ids, dtype=torch.long, device=device))
@@ -785,7 +800,8 @@ class QFormerGraphLLM(torch.nn.Module):
 
         total_loss = clm_loss
 
-        # Option 4: Privileged Cross-Modal & Cross-Scale Offline Top-K KD (Train only, exact causal alignment)
+        # Option 4: Vectorized Privileged Cross-Modal & Cross-Scale Offline Top-K KD
+        # Batches all B target slices into ONE fused (Sum_L, V) log_softmax call for maximum GPU speed!
         teacher_topk_list = samples.get('teacher_topk', None)
         if (
             self.training
@@ -794,7 +810,9 @@ class QFormerGraphLLM(torch.nn.Module):
             and teacher_topk_list is not None
         ):
             student_logits = outputs.logits  # [B, max_length, V]
-            kd_losses = []
+            flat_pred_logits = []
+            flat_indices = []
+            flat_values = []
             for i in range(batch_size):
                 tk = teacher_topk_list[i]
                 if tk is None:
@@ -813,24 +831,25 @@ class QFormerGraphLLM(torch.nn.Module):
 
                 pos_start = sample_pad_lens[i] + sample_prompt_lens[i] - 1
                 pos_end = pos_start + len(tgt_ids)
-                pred_logits_i = student_logits[i, pos_start:pos_end, :]  # [L_i, V]
-                kd_i = compute_topk_kd_loss_torch(
-                    pred_logits_i,
-                    tk["indices"],
-                    tk["values"],
-                    temperature=self.kd_temp,
-                    loss_type=self.kd_loss_type,
-                )
-                kd_losses.append(kd_i)
+                flat_pred_logits.append(student_logits[i, pos_start:pos_end, :])
+                flat_indices.append(tk["indices"])
+                flat_values.append(tk["values"])
 
-            if kd_losses:
+            if flat_pred_logits:
                 if not self._kd_alignment_logged:
                     print(
-                        f"✅ Privileged Top-K KD active & token-aligned "
+                        f"✅ Vectorized Privileged Top-K KD active & token-aligned "
                         f"(loss={self.kd_loss_type}, tau={self.kd_temp}, lambda_kd={self.lambda_kd})!"
                     )
                     self._kd_alignment_logged = True
-                total_loss = total_loss + self.lambda_kd * torch.stack(kd_losses).mean()
+                kd_loss = compute_topk_kd_loss_torch(
+                    torch.cat(flat_pred_logits, dim=0),
+                    torch.cat(flat_indices, dim=0),
+                    torch.cat(flat_values, dim=0),
+                    temperature=self.kd_temp,
+                    loss_type=self.kd_loss_type,
+                )
+                total_loss = total_loss + self.lambda_kd * kd_loss
 
         if q_latent is not None:
             if batch_size > 1 and self.ablation_mode != 'no_itc' and self.lambda_itc > 0:
@@ -844,12 +863,12 @@ class QFormerGraphLLM(torch.nn.Module):
         return total_loss
 
     @torch.no_grad()
-    def inference(self, samples):
+    def inference(self, samples, force_greedy=False):
         device = self._embed_device
         emb_dtype = self.word_embedding.weight.dtype
         batch_size = len(samples['id'])
 
-        questions = self.tokenizer(samples["question"], add_special_tokens=False)
+        questions = self.tokenizer(self._build_user_texts(samples), add_special_tokens=False)
 
         prefix_embeds = self.word_embedding(torch.tensor(self.prefix_ids, dtype=torch.long, device=device))
         suffix_embeds = self.word_embedding(torch.tensor(self.suffix_ids, dtype=torch.long, device=device))
@@ -887,14 +906,15 @@ class QFormerGraphLLM(torch.nn.Module):
         inputs_embeds = torch.stack(batch_inputs_embeds, dim=0).to(device=device, dtype=emb_dtype)
         attention_mask = torch.tensor(batch_attention_mask, dtype=torch.long, device=device)
 
-        num_beams = getattr(self.args, 'num_beams', 1)
+        num_beams = 1 if force_greedy else getattr(self.args, 'num_beams', 1)
         length_penalty = getattr(self.args, 'length_penalty', 1.0)
+        no_rep = getattr(self.args, 'no_repeat_ngram_size', 0)
         eos_id_arg = self.stop_eos_ids if len(self.stop_eos_ids) > 1 else self.stop_eos_ids[0]
 
         gen_kwargs = {
             "inputs_embeds": inputs_embeds,
             "max_new_tokens": self.max_new_tokens,
-            "min_new_tokens": 3,
+            "min_new_tokens": 1,
             "attention_mask": attention_mask,
             "pad_token_id": self.tokenizer.pad_token_id,
             "eos_token_id": eos_id_arg,
@@ -905,8 +925,9 @@ class QFormerGraphLLM(torch.nn.Module):
         if num_beams > 1:
             gen_kwargs["num_beams"] = num_beams
             gen_kwargs["length_penalty"] = length_penalty
-            gen_kwargs["no_repeat_ngram_size"] = 3
             gen_kwargs["early_stopping"] = True
+        if no_rep > 0:
+            gen_kwargs["no_repeat_ngram_size"] = no_rep
 
         with self.maybe_autocast():
             outputs = self.model.generate(**gen_kwargs)

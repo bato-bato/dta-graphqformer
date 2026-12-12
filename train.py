@@ -233,21 +233,23 @@ def main(args):
                 accum_loss = 0.0
                 micro_steps_in_accum = 0
 
-            # Periodic qualitative monitoring strictly on VALIDATION set (never peek at test_dataset!)
-            if (step + 1) % 500 == 0:
+            # Periodic qualitative monitoring strictly on VALIDATION set (greedy for 4x speed!)
+            preview_every = getattr(args, 'preview_every', 1000)
+            if preview_every > 0 and (step + 1) % preview_every == 0:
                 print(f"\n🔍 --- [Stage {args.stage} | Epoch {epoch + 1} | Step {step + 1}/{len(train_loader)}] Train Loss: {loss_val:.4f} ---")
                 if args.stage == 2 and len(val_dataset) > 0:
                     model.eval()
                     with torch.no_grad():
-                        sample_out = model.inference(batch)
+                        inf_kw = {'force_greedy': True} if args.model_name == 'qformer_graph_llm' else {}
+                        sample_out = model.inference(batch, **inf_kw)
                         print(f"🎯 Train Sample Target: {sample_out['label'][0]}")
                         print(f"🤖 Train Sample Pred  : {sample_out['pred'][0]}")
                         print("-" * 55)
 
-                        num_preview = min(5, len(val_dataset))
+                        num_preview = min(3, len(val_dataset))
                         preview_indices = random.sample(range(len(val_dataset)), num_preview)
                         preview_batch = collate_fn([val_dataset[i] for i in preview_indices])
-                        val_out = model.inference(preview_batch)
+                        val_out = model.inference(preview_batch, **inf_kw)
                         print(f"🧪 [VALIDATION PREVIEW - {num_preview} Unseen Val Samples]")
                         for idx_i in range(num_preview):
                             print(f"  [{idx_i + 1}/{num_preview}] Val ID #{val_out['id'][idx_i]}:")
@@ -284,7 +286,8 @@ def main(args):
                 valid_val_steps += 1
 
                 if step == 0 and args.stage == 2:
-                    sample_out = model.inference(batch)
+                    inf_kw = {'force_greedy': True} if args.model_name == 'qformer_graph_llm' else {}
+                    sample_out = model.inference(batch, **inf_kw)
                     print(f"\n🧪 --- [Epoch {epoch + 1} VALIDATION Sample] ---")
                     print(f"🎯 Target: {sample_out['label'][0]}")
                     print(f"🤖 Pred  : {sample_out['pred'][0]}")
@@ -316,9 +319,10 @@ def main(args):
                 collate_fn=collate_fn,
             )
             val_preds, val_refs_list = [], []
+            inf_kw = {'force_greedy': True} if args.model_name == 'qformer_graph_llm' else {}
             with torch.no_grad():
                 for v_batch in val_eval_loader:
-                    v_out = model.inference(v_batch)
+                    v_out = model.inference(v_batch, **inf_kw)
                     val_preds.extend(v_out['pred'])
                     raw_all_labels = v_out.get('all_labels', v_out['label'])
                     for ref_entry in raw_all_labels:

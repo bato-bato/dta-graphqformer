@@ -1,4 +1,5 @@
 import argparse
+import os
 
 
 def csv_list(string):
@@ -12,7 +13,7 @@ def parse_args_llama():
 
     parser.add_argument("--model_name", type=str, default='graph_llm')
     parser.add_argument("--project", type=str, default="project_g_retriever")
-    parser.add_argument("--wandb_mode", type=str, default="online", choices=["online", "offline", "disabled"])
+    parser.add_argument("--wandb_mode", type=str, default=os.environ.get("WANDB_MODE", "online"), choices=["online", "offline", "disabled"])
     parser.add_argument("--seed", type=int, default=0)
 
     parser.add_argument("--dataset", type=str, default='expla_graphs')
@@ -32,8 +33,10 @@ def parse_args_llama():
     # Inference & Validation
     parser.add_argument("--eval_batch_size", type=int, default=16)
     parser.add_argument("--val_eval_samples", type=int, default=200, help="Max validation samples for BLEU during Stage 2 (0 = all)")
-    parser.add_argument("--num_beams", type=int, default=1, help="Beam search width for inference (e.g. 4)")
+    parser.add_argument("--preview_every", type=int, default=1000, help="Log qualitative greedy preview every N train steps (0 = disable)")
+    parser.add_argument("--num_beams", type=int, default=1, help="Beam search width for final test inference (e.g. 4)")
     parser.add_argument("--length_penalty", type=float, default=1.0, help="Length penalty for beam search (e.g. 1.2)")
+    parser.add_argument("--no_repeat_ngram_size", type=int, default=0, help="Optional n-gram repeat ban (default 0 so valid entity mentions are never blocked)")
 
     # LLM / Precision / LoRA / Hardware
     parser.add_argument("--llm_model_name", type=str, default='7b')
@@ -113,6 +116,11 @@ def parse_args_llama():
         "--no_entity_hint",
         action="store_true",
         help="For WebNLG ablation: omit entity names from text prompt (pure soft-token graph-to-text)",
+    )
+    parser.add_argument(
+        "--include_desc",
+        action="store_true",
+        help="Include textual retrieved subgraph (`desc`) in QFormerGraphLLM prompt (recommended for Graph QA: expla_graphs, webqsp, scene_graphs)",
     )
 
     # GNN related

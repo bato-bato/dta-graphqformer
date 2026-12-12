@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import torch
 import pandas as pd
 from tqdm import tqdm
@@ -10,6 +11,22 @@ from src.utils.lm_modeling import load_model, load_text2embedding
 
 model_name = 'sbert'
 path = 'dataset/web_nlg'
+
+
+def normalize_kg_text(text, split_camel=False):
+    """
+    Normalizes KG node/edge strings for SBERT encoding.
+    When `split_camel=True` (for camelCase WebNLG predicates like `populationDensity`
+    or `elevationAboveTheSeaLevel`), splits camelCase into clean natural-language words
+    (`"population density"`, `"elevation above the sea level"`) so SBERT produces sharp,
+    well-separated relation embeddings.
+    """
+    s = str(text).strip().replace('_', ' ')
+    if split_camel:
+        s = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', s)
+        s = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', s)
+    s = re.sub(r'\s+', ' ', s).strip().lower()
+    return s
 
 
 def _is_sequence(obj):
@@ -42,9 +59,9 @@ def process_triplets(triplets):
             continue
 
         src, edge_attr, dst = parts[0], parts[1], parts[2]
-        src_clean = src.replace('_', ' ').lower()
-        dst_clean = dst.replace('_', ' ').lower()
-        edge_clean = edge_attr.replace('_', ' ').lower()
+        src_clean = normalize_kg_text(src, split_camel=False)
+        dst_clean = normalize_kg_text(dst, split_camel=False)
+        edge_clean = normalize_kg_text(edge_attr, split_camel=True)
 
         if src_clean not in nodes:
             nodes[src_clean] = len(nodes)
@@ -243,9 +260,10 @@ def step_two(total_samples):
 
     os.makedirs(f'{path}/graphs', exist_ok=True)
     for i, (n_texts, e_texts, src_list, dst_list, t_text) in enumerate(tqdm(cached_tables, desc="Saving PyG graphs")):
-        x = torch.stack([text_to_emb[t] for t in n_texts], dim=0) if n_texts else torch.zeros((0, emb_dim))
-        e = torch.stack([text_to_emb[t] for t in e_texts], dim=0) if e_texts else torch.zeros((0, emb_dim))
-        y_emb = text_to_emb.get(t_text, zero_emb).unsqueeze(0)  # [1, 1024] -> PyG Batch stacks to [B, 1024]
+        x = torch.stack([text_to_emb[t] for t in n_texts], dim=0).clone() if n_texts else torch.zeros((0, emb_dim))
+        e = torch.stack([text_to_emb[t] for t in e_texts], dim=0).clone() if e_texts else torch.zeros((0, emb_dim))
+        # IMPORTANT: .clone() detaches from the 175MB `all_embs` underlying storage (4KB vs 175MB per file!)
+        y_emb = text_to_emb.get(t_text, zero_emb).unsqueeze(0).clone()
         edge_index = torch.tensor([src_list, dst_list], dtype=torch.long)
         data = Data(x=x, edge_index=edge_index, edge_attr=e, y_emb=y_emb, num_nodes=len(n_texts))
         torch.save(data, f'{path}/graphs/{i}.pt')

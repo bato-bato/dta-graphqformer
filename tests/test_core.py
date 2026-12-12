@@ -67,6 +67,19 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
                     used_names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
                     self.assertNotIn("test_dataset", used_names)
 
+    def test_webnlg_preprocess_clones_y_emb_storage(self):
+        p = os.path.join(REPO_ROOT, "src", "dataset", "preprocess", "web_nlg.py")
+        with open(p, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn(".unsqueeze(0).clone()", src)
+        self.assertIn("normalize_kg_text", src)
+
+    def test_no_hardcoded_no_repeat_ngram_size_3(self):
+        for rel in ("extract_teacher_logits.py", os.path.join("src", "model", "qformer_graph_llm.py")):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn('["no_repeat_ngram_size"] = 3', src, f"Hardcoded no_repeat_ngram_size=3 found in {rel}")
+
     def test_extract_web_imports_base64_and_html(self):
         web_path = os.path.join(REPO_ROOT, "extract_web_knowledge.py")
         with open(web_path, "r", encoding="utf-8") as f:
@@ -105,11 +118,14 @@ class TestLRSchedule(unittest.TestCase):
         self.assertEqual(args.kd_temp, 2.0)
         self.assertEqual(args.kd_loss_type, "jsd")
 
-        with patch.object(sys, "argv", ["train.py", "--ablation_mode", "no_kd", "--teacher_cache", "cache.pt", "--kd_loss_type", "reverse_kl"]):
+        with patch.object(sys, "argv", ["train.py", "--ablation_mode", "no_kd", "--teacher_cache", "cache.pt", "--kd_loss_type", "reverse_kl", "--include_desc", "--preview_every", "0"]):
             args_kd = parse_args_llama()
         self.assertEqual(args_kd.ablation_mode, "no_kd")
         self.assertEqual(args_kd.teacher_cache, "cache.pt")
         self.assertEqual(args_kd.kd_loss_type, "reverse_kl")
+        self.assertTrue(args_kd.include_desc)
+        self.assertEqual(args_kd.preview_every, 0)
+        self.assertEqual(args_kd.no_repeat_ngram_size, 0)
 
     def test_kb_llm_strong_models_and_qwen3_think_stripping(self):
         from src.utils.kb_llm import MODEL_MAP, strip_thinking_blocks
@@ -321,10 +337,10 @@ class TestPrivilegedKnowledgeDistillation(unittest.TestCase):
 
         prompt = etl.build_privileged_teacher_prompt([
             'Aarhus_Airport | cityServed | "Aarhus, Denmark"',
-            ('Ba_Dinh_Square', 'locatedIn', 'Hanoi'),
+            ('Ba_Dinh_Square', 'elevationAboveTheSeaLevel', '12.0'),
         ])
-        self.assertIn("(Aarhus Airport) --[cityServed]--> (\"Aarhus, Denmark\")", prompt)
-        self.assertIn("(Ba Dinh Square) --[locatedIn]--> (Hanoi)", prompt)
+        self.assertIn('(Aarhus Airport) --[city Served]--> ("Aarhus, Denmark")', prompt)
+        self.assertIn("(Ba Dinh Square) --[elevation Above The Sea Level]--> (12.0)", prompt)
         self.assertIn("Output:", prompt)
 
 

@@ -53,9 +53,9 @@ def step_two():
         for i in tqdm(range(len(dataset))):
             nodes = pd.read_csv(f'{path}/nodes/{i}.csv')
             edges = pd.read_csv(f'{path}/edges/{i}.csv')
-            x = text2embedding(model, tokenizer, device, nodes.node_attr.tolist())
-            e = text2embedding(model, tokenizer, device, edges.edge_attr.tolist())
-            edge_index = torch.LongTensor([edges.src, edges.dst])
+            x = text2embedding(model, tokenizer, device, nodes.node_attr.fillna('').astype(str).tolist())
+            e = text2embedding(model, tokenizer, device, edges.edge_attr.fillna('').astype(str).tolist())
+            edge_index = torch.tensor([edges.src.tolist(), edges.dst.tolist()], dtype=torch.long)
             data = Data(x=x, edge_index=edge_index, edge_attr=e, num_nodes=len(nodes))
             torch.save(data, f'{path}/graphs/{i}.pt')
 
