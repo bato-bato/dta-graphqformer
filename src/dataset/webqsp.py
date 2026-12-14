@@ -34,7 +34,8 @@ class WebQSPDataset(Dataset):
         data = self.dataset[index]
         question = f'Question: {data["question"]}\nAnswer: '
         graph = torch.load(f'{cached_graph}/{index}.pt', weights_only=False)
-        desc = open(f'{cached_desc}/{index}.txt', 'r').read()
+        with open(f'{cached_desc}/{index}.txt', 'r', encoding='utf-8') as f:
+            desc = f.read()
         label = ('|').join(data['answer']).lower()
 
         return {
@@ -48,12 +49,12 @@ class WebQSPDataset(Dataset):
     def get_idx_split(self):
 
         # Load the saved indices
-        with open(f'{path}/split/train_indices.txt', 'r') as file:
-            train_indices = [int(line.strip()) for line in file]
-        with open(f'{path}/split/val_indices.txt', 'r') as file:
-            val_indices = [int(line.strip()) for line in file]
-        with open(f'{path}/split/test_indices.txt', 'r') as file:
-            test_indices = [int(line.strip()) for line in file]
+        with open(f'{path}/split/train_indices.txt', 'r', encoding='utf-8') as file:
+            train_indices = [int(line.strip()) for line in file if line.strip()]
+        with open(f'{path}/split/val_indices.txt', 'r', encoding='utf-8') as file:
+            val_indices = [int(line.strip()) for line in file if line.strip()]
+        with open(f'{path}/split/test_indices.txt', 'r', encoding='utf-8') as file:
+            test_indices = [int(line.strip()) for line in file if line.strip()]
 
         return {'train': train_indices, 'val': val_indices, 'test': test_indices}
 
@@ -78,7 +79,8 @@ def preprocess():
         q_emb = q_embs[index]
         subg, desc = retrieval_via_pcst(graph, q_emb, nodes, edges, topk=3, topk_e=5, cost_e=0.5)
         torch.save(subg, f'{cached_graph}/{index}.pt')
-        open(f'{cached_desc}/{index}.txt', 'w').write(desc)
+        with open(f'{cached_desc}/{index}.txt', 'w', encoding='utf-8') as f:
+            f.write(desc)
 
 
 if __name__ == '__main__':

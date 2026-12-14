@@ -240,7 +240,7 @@ def main(args):
                 if args.stage == 2 and len(val_dataset) > 0:
                     model.eval()
                     with torch.no_grad():
-                        inf_kw = {'force_greedy': True} if args.model_name == 'qformer_graph_llm' else {}
+                        inf_kw = {'force_greedy': True} if args.model_name in ('qformer_graph_llm', 'graph_llm') else {}
                         sample_out = model.inference(batch, **inf_kw)
                         print(f"🎯 Train Sample Target: {sample_out['label'][0]}")
                         print(f"🤖 Train Sample Pred  : {sample_out['pred'][0]}")
@@ -286,7 +286,7 @@ def main(args):
                 valid_val_steps += 1
 
                 if step == 0 and args.stage == 2:
-                    inf_kw = {'force_greedy': True} if args.model_name == 'qformer_graph_llm' else {}
+                    inf_kw = {'force_greedy': True} if args.model_name in ('qformer_graph_llm', 'graph_llm') else {}
                     sample_out = model.inference(batch, **inf_kw)
                     print(f"\n🧪 --- [Epoch {epoch + 1} VALIDATION Sample] ---")
                     print(f"🎯 Target: {sample_out['label'][0]}")
@@ -319,7 +319,7 @@ def main(args):
                 collate_fn=collate_fn,
             )
             val_preds, val_refs_list = [], []
-            inf_kw = {'force_greedy': True} if args.model_name == 'qformer_graph_llm' else {}
+            inf_kw = {'force_greedy': True} if args.model_name in ('qformer_graph_llm', 'graph_llm') else {}
             with torch.no_grad():
                 for v_batch in val_eval_loader:
                     v_out = model.inference(v_batch, **inf_kw)

@@ -322,6 +322,16 @@ def finetune_privileged_teacher(model, tokenizer, raw_data, train_indices, val_i
     os.makedirs(lora_save_dir, exist_ok=True)
     model.save_pretrained(lora_save_dir)
     print(f"💾 Saved Privileged Teacher LoRA adapter to: {lora_save_dir}")
+
+    # Disable gradient checkpointing & release optimizer state before fast KV-cache eval/extraction
+    if hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
+    if hasattr(model.config, "use_cache"):
+        model.config.use_cache = True
+    del optimizer, params
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return model
 
 
@@ -390,10 +400,14 @@ def evaluate_privileged_teacher(model, tokenizer, raw_data, test_indices, prefix
                     .strip()
                     .strip('"\'')
                 )
+                targets_list = raw_data[sid].get("targets")
+                if not isinstance(targets_list, list) or not targets_list:
+                    targets_list = [_extract_primary_target(raw_data[sid])]
                 fout.write(json.dumps({
                     "id": sid,
                     "pred": p_clean,
                     "label": _extract_primary_target(raw_data[sid]),
+                    "all_labels": targets_list,
                 }, ensure_ascii=False) + "\n")
 
     score = get_accuracy_web_nlg(pred_path, raw_data_path=os.path.join(args.dataset_dir, "raw_data.json"))

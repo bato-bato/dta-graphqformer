@@ -346,12 +346,20 @@ class QFormerGraphLLM(torch.nn.Module):
         if gpu_count > 0 and getattr(args, 'max_memory', None):
             load_kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            args.llm_model_path,
-            use_fast=False,
-            revision=load_kwargs["revision"],
-            trust_remote_code=True,
-        )
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                args.llm_model_path,
+                use_fast=True,
+                revision=load_kwargs["revision"],
+                trust_remote_code=True,
+            )
+        except Exception:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                args.llm_model_path,
+                use_fast=False,
+                revision=load_kwargs["revision"],
+                trust_remote_code=True,
+            )
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = (
                 self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
@@ -696,15 +704,24 @@ class QFormerGraphLLM(torch.nn.Module):
         div_loss = self.compute_diversity_loss(q_latent)
         return itc_loss + self.lambda_div * div_loss
 
-    def _build_user_texts(self, samples):
-        questions = samples["question"]
+    def _tokenize_user_inputs(self, samples):
+        """
+        Tokenizes prompt inputs while preserving the FULL question when --include_desc
+        is enabled (truncating ONLY `desc` to `max_txt_len`, matching G-Retriever so long
+        WebQSP subgraphs never chop off the question).
+        """
+        questions = self.tokenizer(samples["question"], add_special_tokens=False)
         if not self.include_desc or "desc" not in samples:
-            return questions
-        descs = samples["desc"]
+            return [q_ids[:self.max_txt_len] for q_ids in questions.input_ids]
+
+        descs = self.tokenizer(samples["desc"], add_special_tokens=False)
+        sep_ids = self.tokenizer.encode("\n\n", add_special_tokens=False)
         merged = []
-        for d, q in zip(descs, questions):
-            d_str = str(d).strip()
-            merged.append(f"{d_str}\n\n{q}" if d_str else str(q))
+        for d_ids, q_ids in zip(descs.input_ids, questions.input_ids):
+            if d_ids:
+                merged.append(d_ids[:self.max_txt_len] + sep_ids + q_ids)
+            else:
+                merged.append(q_ids)
         return merged
 
     def forward(self, samples):
@@ -712,7 +729,7 @@ class QFormerGraphLLM(torch.nn.Module):
         emb_dtype = self.word_embedding.weight.dtype
         batch_size = len(samples['id'])
 
-        questions = self.tokenizer(self._build_user_texts(samples), add_special_tokens=False)
+        user_input_ids_list = self._tokenize_user_inputs(samples)
         labels = self.tokenizer(samples["label"], add_special_tokens=False)
 
         prefix_embeds = self.word_embedding(torch.tensor(self.prefix_ids, dtype=torch.long, device=device))
@@ -736,7 +753,7 @@ class QFormerGraphLLM(torch.nn.Module):
         sample_pad_lens = []
 
         for i in range(batch_size):
-            q_ids = questions.input_ids[i][:self.max_txt_len]
+            q_ids = user_input_ids_list[i]
             lbl_ids = labels.input_ids[i][:self.max_new_tokens]
             truncated_label_ids.append(lbl_ids)
 
@@ -868,7 +885,7 @@ class QFormerGraphLLM(torch.nn.Module):
         emb_dtype = self.word_embedding.weight.dtype
         batch_size = len(samples['id'])
 
-        questions = self.tokenizer(self._build_user_texts(samples), add_special_tokens=False)
+        user_input_ids_list = self._tokenize_user_inputs(samples)
 
         prefix_embeds = self.word_embedding(torch.tensor(self.prefix_ids, dtype=torch.long, device=device))
         suffix_embeds = self.word_embedding(torch.tensor(self.suffix_ids, dtype=torch.long, device=device))
@@ -884,7 +901,7 @@ class QFormerGraphLLM(torch.nn.Module):
         batch_inputs_embeds = []
         batch_attention_mask = []
         for i in range(batch_size):
-            q_ids = questions.input_ids[i][:self.max_txt_len]
+            q_ids = user_input_ids_list[i]
             q_embeds = self.word_embedding(torch.tensor(q_ids, dtype=torch.long, device=device))
 
             parts = [prefix_embeds]

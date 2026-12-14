@@ -70,12 +70,20 @@ class GraphLLM(torch.nn.Module):
         if gpu_count > 0 and getattr(args, 'max_memory', None):
             load_kwargs["max_memory"] = {i: f'{size}GiB' for i, size in enumerate(args.max_memory[:gpu_count])}
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            args.llm_model_path,
-            use_fast=False,
-            revision=load_kwargs["revision"],
-            trust_remote_code=True,
-        )
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                args.llm_model_path,
+                use_fast=True,
+                revision=load_kwargs["revision"],
+                trust_remote_code=True,
+            )
+        except Exception:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                args.llm_model_path,
+                use_fast=False,
+                revision=load_kwargs["revision"],
+                trust_remote_code=True,
+            )
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = (
                 self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 0
@@ -263,7 +271,7 @@ class GraphLLM(torch.nn.Module):
         return outputs.loss
 
     @torch.no_grad()
-    def inference(self, samples):
+    def inference(self, samples, force_greedy=False):
         device = self.device
         emb_dtype = self.word_embedding.weight.dtype
 
@@ -296,16 +304,23 @@ class GraphLLM(torch.nn.Module):
         attention_mask = torch.tensor(batch_attention_mask, dtype=torch.long, device=device)
         eos_id_arg = self.stop_eos_ids if len(self.stop_eos_ids) > 1 else self.stop_eos_ids[0]
 
+        gen_kwargs = {
+            "inputs_embeds": inputs_embeds,
+            "max_new_tokens": self.max_new_tokens,
+            "attention_mask": attention_mask,
+            "do_sample": False,
+            "pad_token_id": self.tokenizer.pad_token_id,
+            "eos_token_id": eos_id_arg,
+            "use_cache": True,
+        }
+        num_beams = 1 if force_greedy else getattr(self.args, 'num_beams', 1)
+        if num_beams > 1:
+            gen_kwargs["num_beams"] = num_beams
+            gen_kwargs["length_penalty"] = getattr(self.args, 'length_penalty', 1.0)
+            gen_kwargs["early_stopping"] = True
+
         with self.maybe_autocast():
-            outputs = self.model.generate(
-                inputs_embeds=inputs_embeds,
-                max_new_tokens=self.max_new_tokens,
-                attention_mask=attention_mask,
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=eos_id_arg,
-                use_cache=True,
-            )
+            outputs = self.model.generate(**gen_kwargs)
 
         raw_preds = self.tokenizer.batch_decode(outputs, skip_special_tokens=True)
         pred = [
