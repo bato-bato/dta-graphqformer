@@ -73,6 +73,21 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
             src = f.read()
         self.assertIn(".unsqueeze(0).clone()", src)
         self.assertIn("normalize_kg_text", src)
+        self.assertIn("local_raw_path", src)
+        self.assertIn("hf_hub_download", src)
+
+    def test_lm_modeling_has_no_top_level_gensim_import(self):
+        p = os.path.join(REPO_ROOT, "src", "utils", "lm_modeling.py")
+        with open(p, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        top_level_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_level_imports.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top_level_imports.add(node.module.split(".")[0])
+        self.assertNotIn("gensim", top_level_imports, "gensim must be lazy-imported inside load_word2vec()")
 
     def test_no_hardcoded_no_repeat_ngram_size_3(self):
         for rel in ("extract_teacher_logits.py", os.path.join("src", "model", "qformer_graph_llm.py")):

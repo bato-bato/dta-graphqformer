@@ -1,5 +1,4 @@
 from tqdm import tqdm
-import gensim
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -59,6 +58,7 @@ class Sentence_Transformer(nn.Module):
 
 
 def load_word2vec():
+    import gensim
     print(f'Loading Google\'s pre-trained Word2Vec model from {word2vec_path}...')
     model = gensim.models.KeyedVectors.load_word2vec_format(word2vec_path, binary=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

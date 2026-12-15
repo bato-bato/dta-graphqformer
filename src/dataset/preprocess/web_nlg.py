@@ -5,7 +5,6 @@ import torch
 import pandas as pd
 from tqdm import tqdm
 from torch_geometric.data.data import Data
-import datasets
 
 from src.utils.lm_modeling import load_model, load_text2embedding
 
@@ -148,43 +147,105 @@ def extract_all_targets(item):
     return primary_target, dedup_targets, all_targets_str
 
 
-def step_one():
-    os.makedirs(f'{path}/nodes', exist_ok=True)
-    os.makedirs(f'{path}/edges', exist_ok=True)
-    os.makedirs(path, exist_ok=True)
-
-    print("Loading WebNLG dataset via Parquet engine...")
+def _load_webnlg_splits_remote():
+    """
+    Loads GEM/web_nlg (English) train/validation/test splits from HuggingFace Parquet.
+    Tier 1: huggingface_hub.hf_hub_download + pandas.read_parquet (most reliable on Colab).
+    Tier 2: datasets.load_dataset('parquet', data_files=...)
+    Tier 3: datasets.load_dataset('GEM/web_nlg', 'en') (legacy datasets<3.0)
+    """
+    # Tier 1: Direct parquet download via huggingface_hub
     try:
+        from huggingface_hub import hf_hub_download
+        print("Loading WebNLG dataset via HuggingFace Hub Parquet...")
+        raw_dataset = {}
+        for hf_key in ("train", "validation", "test"):
+            pq_file = hf_hub_download(
+                repo_id="GEM/web_nlg",
+                repo_type="dataset",
+                revision="refs/convert/parquet",
+                filename=f"en/{hf_key}/0000.parquet",
+            )
+            raw_dataset[hf_key] = pd.read_parquet(pq_file).to_dict(orient="records")
+        print("Successfully loaded WebNLG Parquet dataset via huggingface_hub!")
+        return raw_dataset
+    except Exception as e1:
+        print(f"Tier-1 hf_hub_download Parquet failed: {e1}. Trying datasets Parquet engine...")
+
+    # Tier 2: datasets Parquet engine
+    try:
+        import datasets
         raw_dataset = {
             "train": datasets.load_dataset("parquet", data_files="https://huggingface.co/datasets/GEM/web_nlg/resolve/refs%2Fconvert%2Fparquet/en/train/0000.parquet")["train"],
             "validation": datasets.load_dataset("parquet", data_files="https://huggingface.co/datasets/GEM/web_nlg/resolve/refs%2Fconvert%2Fparquet/en/validation/0000.parquet")["train"],
             "test": datasets.load_dataset("parquet", data_files="https://huggingface.co/datasets/GEM/web_nlg/resolve/refs%2Fconvert%2Fparquet/en/test/0000.parquet")["train"],
         }
-        print("Successfully loaded WebNLG Parquet dataset!")
-    except Exception as e:
-        print(f"Loading Parquet dataset failed: {e}. Trying GEM/web_nlg...")
-        raw_dataset = datasets.load_dataset("GEM/web_nlg", "en")
+        print("Successfully loaded WebNLG Parquet dataset via datasets!")
+        return raw_dataset
+    except Exception as e2:
+        print(f"Tier-2 datasets Parquet failed: {e2}. Trying GEM/web_nlg...")
+
+    # Tier 3: Legacy datasets script
+    import datasets
+    return datasets.load_dataset("GEM/web_nlg", "en")
+
+
+def step_one():
+    os.makedirs(f'{path}/nodes', exist_ok=True)
+    os.makedirs(f'{path}/edges', exist_ok=True)
+    os.makedirs(path, exist_ok=True)
 
     all_samples = []
-    split_counts = {}
+    split_counts = {'train': 0, 'val': 0, 'test': 0}
+    local_raw_path = f'{path}/raw_data.json'
 
-    for split_name, hf_key in [('train', 'train'), ('val', 'validation'), ('test', 'test')]:
-        split_data = raw_dataset[hf_key]
-        count = 0
-        for item in split_data:
-            triplets = item.get('input', item.get('input_triples', []))
-            if _is_sequence(triplets) and not isinstance(triplets, list):
-                triplets = list(triplets)
-            primary_target, targets_list, all_targets_str = extract_all_targets(item)
-            all_samples.append({
-                'triplets': triplets,
-                'target': primary_target,
-                'targets': targets_list,
-                'all_targets': all_targets_str,
-                'split': split_name,
-            })
-            count += 1
-        split_counts[split_name] = count
+    try:
+        raw_dataset = _load_webnlg_splits_remote()
+        for split_name, hf_key in [('train', 'train'), ('val', 'validation'), ('test', 'test')]:
+            split_data = raw_dataset[hf_key]
+            count = 0
+            for item in split_data:
+                triplets = item.get('input', item.get('input_triples', []))
+                if _is_sequence(triplets) and not isinstance(triplets, list):
+                    triplets = list(triplets)
+                primary_target, targets_list, all_targets_str = extract_all_targets(item)
+                all_samples.append({
+                    'triplets': triplets,
+                    'target': primary_target,
+                    'targets': targets_list,
+                    'all_targets': all_targets_str,
+                    'split': split_name,
+                })
+                count += 1
+            split_counts[split_name] = count
+    except Exception as e_remote:
+        if os.path.exists(local_raw_path):
+            print(
+                f"⚠️ Remote HuggingFace WebNLG loading failed ({e_remote}). "
+                f"Falling back to local '{local_raw_path}'..."
+            )
+            with open(local_raw_path, 'r', encoding='utf-8') as f:
+                local_samples = json.load(f)
+            for item in local_samples:
+                triplets = item.get('triplets', item.get('input', []))
+                if _is_sequence(triplets) and not isinstance(triplets, list):
+                    triplets = list(triplets)
+                primary_target, targets_list, all_targets_str = extract_all_targets(item)
+                sp = item.get('split', 'train')
+                if sp not in split_counts:
+                    sp = 'test'
+                all_samples.append({
+                    'triplets': triplets,
+                    'target': primary_target,
+                    'targets': targets_list,
+                    'all_targets': all_targets_str,
+                    'split': sp,
+                })
+                split_counts[sp] += 1
+        else:
+            raise RuntimeError(
+                f"Failed to load WebNLG from HuggingFace ({e_remote}) and local '{local_raw_path}' does not exist."
+            ) from e_remote
 
     avg_test_refs = (
         sum(len(s['targets']) for s in all_samples if s['split'] == 'test')
