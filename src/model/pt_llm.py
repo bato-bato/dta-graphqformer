@@ -1,7 +1,6 @@
 import math
 import contextlib
 import torch
-from torch.cuda.amp import autocast as autocast
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from peft import (
     LoraConfig,

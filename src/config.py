@@ -33,6 +33,9 @@ def parse_args_llama():
     # Inference & Validation
     parser.add_argument("--eval_batch_size", type=int, default=16)
     parser.add_argument("--val_eval_samples", type=int, default=200, help="Max validation samples for BLEU during Stage 2 (0 = all)")
+    parser.add_argument("--max_train_samples", type=int, default=0, help="Optional cap on train samples for fast smoke tests (0 = all)")
+    parser.add_argument("--max_val_samples", type=int, default=0, help="Optional cap on val samples for fast smoke tests (0 = all)")
+    parser.add_argument("--max_test_samples", type=int, default=0, help="Optional cap on test samples for fast smoke tests (0 = all)")
     parser.add_argument("--preview_every", type=int, default=1000, help="Log qualitative greedy preview every N train steps (0 = disable)")
     parser.add_argument("--num_beams", type=int, default=1, help="Beam search width for final test inference (e.g. 4)")
     parser.add_argument("--length_penalty", type=float, default=1.0, help="Length penalty for beam search (e.g. 1.2)")

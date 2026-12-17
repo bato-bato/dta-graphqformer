@@ -89,6 +89,22 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
                 top_level_imports.add(node.module.split(".")[0])
         self.assertNotIn("gensim", top_level_imports, "gensim must be lazy-imported inside load_word2vec()")
 
+    def test_notebooks_have_zero_shell_bang_commands(self):
+        import glob, re
+        nb_files = sorted(glob.glob(os.path.join(REPO_ROOT, "notebooks", "*.ipynb")))
+        self.assertGreaterEqual(len(nb_files), 3)
+        for nb_path in nb_files:
+            with open(nb_path, "r", encoding="utf-8") as f:
+                nb = json.load(f)
+            for ci, cell in enumerate(nb["cells"]):
+                if cell["cell_type"] != "code":
+                    continue
+                for ln in "".join(cell["source"]).splitlines():
+                    self.assertFalse(
+                        bool(re.match(r"^\s*!", ln)),
+                        f"Found silent '!' shell command in {os.path.basename(nb_path)} cell {ci}: {ln}",
+                    )
+
     def test_no_hardcoded_no_repeat_ngram_size_3(self):
         for rel in ("extract_teacher_logits.py", os.path.join("src", "model", "qformer_graph_llm.py")):
             with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
@@ -141,6 +157,13 @@ class TestLRSchedule(unittest.TestCase):
         self.assertTrue(args_kd.include_desc)
         self.assertEqual(args_kd.preview_every, 0)
         self.assertEqual(args_kd.no_repeat_ngram_size, 0)
+        self.assertEqual(args_kd.max_train_samples, 0)
+        self.assertEqual(args_kd.max_val_samples, 0)
+        self.assertEqual(args_kd.max_test_samples, 0)
+
+        with patch.object(sys, "argv", ["train.py", "--max_train_samples", "16", "--max_val_samples", "8", "--max_test_samples", "4"]):
+            args_sm = parse_args_llama()
+        self.assertEqual((args_sm.max_train_samples, args_sm.max_val_samples, args_sm.max_test_samples), (16, 8, 4))
 
     def test_kb_llm_strong_models_and_qwen3_think_stripping(self):
         from src.utils.kb_llm import MODEL_MAP, strip_thinking_blocks
@@ -381,6 +404,16 @@ class TestTorchGraphQFormerMath(unittest.TestCase):
             m = cls(in_channels=64, hidden_channels=64, out_channels=64, num_layers=3, dropout=0.1, num_heads=4)
             m.train()
             out, _ = m(x, edge_index, edge_attr)
+            self.assertEqual(out.shape, (1, 64))
+            self.assertTrue(torch.isfinite(out).all())
+
+        # Also verify 0-edge graph (can occur in PCST-pruned WebQSP subgraphs)
+        empty_ei = torch.zeros((2, 0), dtype=torch.long)
+        empty_ea = torch.zeros((0, 64))
+        for cls in (GraphTransformer, GCN, GAT):
+            m = cls(in_channels=64, hidden_channels=64, out_channels=64, num_layers=2, dropout=0.1, num_heads=4)
+            m.train()
+            out, _ = m(x, empty_ei, empty_ea)
             self.assertEqual(out.shape, (1, 64))
             self.assertTrue(torch.isfinite(out).all())
 

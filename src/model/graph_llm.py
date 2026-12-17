@@ -136,6 +136,12 @@ class GraphLLM(torch.nn.Module):
                 model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
                 if hasattr(model.config, 'use_cache'):
                     model.config.use_cache = False
+            elif getattr(args, 'grad_ckpt', False) and hasattr(model, 'gradient_checkpointing_enable'):
+                model.gradient_checkpointing_enable()
+                if hasattr(model, 'enable_input_require_grads'):
+                    model.enable_input_require_grads()
+                if hasattr(model.config, 'use_cache'):
+                    model.config.use_cache = False
             config = LoraConfig(
                 r=lora_r,
                 lora_alpha=lora_alpha,

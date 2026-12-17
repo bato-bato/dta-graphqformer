@@ -82,6 +82,25 @@ def main(args):
 
     dataset = _build_dataset(args)
     idx_split = dataset.get_idx_split()
+    max_tr = int(getattr(args, 'max_train_samples', 0) or 0)
+    max_va = int(getattr(args, 'max_val_samples', 0) or 0)
+    max_te = int(getattr(args, 'max_test_samples', 0) or 0)
+    if max_tr > 0:
+        idx_split['train'] = idx_split['train'][:max_tr]
+    if max_va > 0:
+        idx_split['val'] = idx_split['val'][:max_va]
+    if max_te > 0:
+        idx_split['test'] = idx_split['test'][:max_te]
+    if max_tr > 0 or max_va > 0 or max_te > 0:
+        print(
+            f"🧪 [SMOKE/SUBSET MODE] train={len(idx_split['train'])}, "
+            f"val={len(idx_split['val'])}, test={len(idx_split['test'])}"
+        )
+    if args.stage == 1 and (len(idx_split['train']) < args.batch_size or len(idx_split['val']) < args.batch_size):
+        raise ValueError(
+            f"Stage 1 uses drop_last=True and requires train/val >= batch_size ({args.batch_size}), "
+            f"got train={len(idx_split['train'])}, val={len(idx_split['val'])}."
+        )
 
     # Step 2: Build DataLoaders
     train_dataset = [dataset[i] for i in idx_split['train']]
@@ -371,6 +390,11 @@ def main(args):
             print(f'Early stop at epoch {epoch}')
             break
 
+    if torch.cuda.is_available():
+        peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        print(f"📊 [PEAK VRAM] {peak_gb:.2f} GB / {total_gb:.1f} GB")
+
     _cleanup_cuda()
 
     if args.stage == 1:
@@ -408,6 +432,10 @@ def main(args):
     test_metric = eval_funcs[args.dataset](path)
     print(f'Test Primary Metric ({args.dataset}): {test_metric}')
     wandb.log({'Test Metric': test_metric})
+    if torch.cuda.is_available():
+        peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        print(f"📊 [PEAK VRAM (incl. Test Eval)] {peak_gb:.2f} GB / {total_gb:.1f} GB")
 
 
 if __name__ == "__main__":
