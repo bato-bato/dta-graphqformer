@@ -104,6 +104,36 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
                         bool(re.match(r"^\s*!", ln)),
                         f"Found silent '!' shell command in {os.path.basename(nb_path)} cell {ci}: {ln}",
                     )
+                cleaned = "\n".join(
+                    (re.match(r"^(\s*)", ln).group(1) + "pass" if re.match(r"^\s*[!%]", ln) else ln)
+                    for ln in "".join(cell["source"]).splitlines()
+                )
+                tree = ast.parse(cleaned, filename=f"{os.path.basename(nb_path)}:cell_{ci}")
+                defined = set(dir(__builtins__ if isinstance(__builtins__, dict) else __builtins__))
+                if isinstance(__builtins__, dict):
+                    defined = set(__builtins__.keys())
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.Import, ast.ImportFrom)):
+                        for a in node.names:
+                            defined.add(a.asname or a.name.split(".")[0])
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        defined.add(node.name)
+                        if hasattr(node, "args"):
+                            for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                                defined.add(a.arg)
+                            if node.args.vararg:
+                                defined.add(node.args.vararg.arg)
+                            if node.args.kwarg:
+                                defined.add(node.args.kwarg.arg)
+                    elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                        defined.add(node.id)
+                    elif isinstance(node, ast.ExceptHandler) and node.name:
+                        defined.add(node.name)
+                undef = sorted({
+                    n.id for n in ast.walk(tree)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in defined
+                })
+                self.assertEqual(undef, [], f"Undefined names in {os.path.basename(nb_path)} cell {ci}: {undef}")
 
     def test_no_hardcoded_no_repeat_ngram_size_3(self):
         for rel in ("extract_teacher_logits.py", os.path.join("src", "model", "qformer_graph_llm.py")):
