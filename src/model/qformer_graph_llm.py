@@ -1,5 +1,6 @@
 import contextlib
 import math
+import random
 import re
 import torch
 import torch.nn as nn
@@ -196,7 +197,15 @@ class GraphQFormerModule(nn.Module):
         nn.init.normal_(self.llm_proj.weight, mean=0.0, std=proj_init_std)
         nn.init.zeros_(self.llm_proj.bias)
 
-    def forward(self, graphs, n_embeds, g_embeds):
+        # 9. Native-Space Residual Cross-Attention (NS-RCA): routes native LLM word embeddings
+        # directly into the K soft-token slots without a 4096->768->4096 zero-shot bottleneck.
+        self.use_native_res = ablation_mode not in ('no_native_res', 'no_graph')
+        self.route_q = nn.Linear(hidden_dim, hidden_dim)
+        self.route_k = nn.Linear(hidden_dim, hidden_dim)
+        self.native_triplet_edge_logit = nn.Parameter(torch.tensor(1.4))  # sigmoid(1.4) ~= 0.80 edge weight
+        self.native_res_scale = nn.Parameter(torch.tensor(0.5))
+
+    def forward(self, graphs, n_embeds, g_embeds, native_node_embeds=None, native_edge_embeds=None):
         device = g_embeds.device
         batch_size = g_embeds.shape[0]
         dtype = self.raw_node_proj.weight.dtype
@@ -249,25 +258,82 @@ class GraphQFormerModule(nn.Module):
             proj_triplets = None
             edge_batch = None
 
-        sample_kv_seqs = []
-        for i in range(batch_size):
-            nodes_i = node_tokens[graphs.batch == i]
-            g_i = proj_g_embeds[i].unsqueeze(0)
-            if proj_triplets is not None:
-                edges_i = proj_triplets[edge_batch == i]
-                kv_i = torch.cat([nodes_i, edges_i, g_i], dim=0)
+        native_active = (
+            self.use_native_res
+            and native_node_embeds is not None
+            and native_node_embeds.shape[0] == graphs.x.shape[0]
+            and native_node_embeds.shape[-1] == self.llm_dim
+            and (
+                (not has_edges)
+                or (
+                    native_edge_embeds is not None
+                    and native_edge_embeds.shape[0] == graphs.edge_attr.shape[0]
+                    and native_edge_embeds.shape[-1] == self.llm_dim
+                )
+            )
+        )
+        if native_active:
+            nat_nodes = native_node_embeds.to(device=device, dtype=dtype)
+            nat_global = scatter(nat_nodes, graphs.batch, dim=0, reduce='mean', dim_size=batch_size)
+            if has_edges:
+                nat_edges = native_edge_embeds.to(device=device, dtype=dtype)
+                w_e = torch.sigmoid(self.native_triplet_edge_logit)
+                w_n = 0.5 * (1.0 - w_e)
+                nat_triplets = w_e * nat_edges + w_n * (nat_nodes[src_idx] + nat_nodes[dst_idx])
             else:
-                kv_i = torch.cat([nodes_i, g_i], dim=0)
-            sample_kv_seqs.append(kv_i)
+                nat_triplets = None
+        else:
+            nat_nodes = None
+            nat_global = None
+            nat_triplets = None
+
+        # Fast vectorized bincount+split avoids per-sample GPU boolean mask syncs
+        node_counts = torch.bincount(graphs.batch, minlength=batch_size).tolist()
+        node_splits = torch.split(node_tokens, node_counts, dim=0)
+        if proj_triplets is not None:
+            edge_counts = torch.bincount(edge_batch, minlength=batch_size).tolist()
+            edge_splits = torch.split(proj_triplets, edge_counts, dim=0)
+        else:
+            edge_counts = [0] * batch_size
+            edge_splits = None
+
+        if native_active:
+            nat_node_splits = torch.split(nat_nodes, node_counts, dim=0)
+            nat_edge_splits = torch.split(nat_triplets, edge_counts, dim=0) if nat_triplets is not None else None
+        else:
+            nat_node_splits = None
+            nat_edge_splits = None
+
+        sample_kv_seqs = []
+        sample_nat_seqs = []
+        for i in range(batch_size):
+            g_i = proj_g_embeds[i].unsqueeze(0)
+            if edge_splits is not None:
+                sample_kv_seqs.append(torch.cat([node_splits[i], edge_splits[i], g_i], dim=0))
+            else:
+                sample_kv_seqs.append(torch.cat([node_splits[i], g_i], dim=0))
+
+            if native_active:
+                ng_i = nat_global[i].unsqueeze(0)
+                if nat_edge_splits is not None:
+                    sample_nat_seqs.append(torch.cat([nat_node_splits[i], nat_edge_splits[i], ng_i], dim=0))
+                else:
+                    sample_nat_seqs.append(torch.cat([nat_node_splits[i], ng_i], dim=0))
 
         max_len = max(seq.shape[0] for seq in sample_kv_seqs)
         key_value_tensor = torch.zeros(batch_size, max_len, self.hidden_dim, device=device, dtype=dtype)
         key_padding_mask = torch.ones(batch_size, max_len, device=device, dtype=torch.bool)
+        native_kv_tensor = (
+            torch.zeros(batch_size, max_len, self.llm_dim, device=device, dtype=dtype)
+            if native_active else None
+        )
 
         for i, seq in enumerate(sample_kv_seqs):
             seq_len = seq.shape[0]
             key_value_tensor[i, :seq_len] = seq
             key_padding_mask[i, :seq_len] = False
+            if native_kv_tensor is not None:
+                native_kv_tensor[i, :seq_len] = sample_nat_seqs[i]
 
         key_value_tensor = self.norm_kv(key_value_tensor)
         queries = self.query_tokens.expand(batch_size, -1, -1).contiguous()
@@ -277,6 +343,16 @@ class GraphQFormerModule(nn.Module):
 
         q_latent = self.final_norm(queries)           # [B, K, hidden_dim]
         graph_soft_tokens = self.llm_proj(q_latent)   # [B, K, llm_dim]
+
+        if native_kv_tensor is not None:
+            rq = self.route_q(q_latent)                                              # [B, K, hidden_dim]
+            rk = self.route_k(key_value_tensor)                                      # [B, M, hidden_dim]
+            route_scores = torch.bmm(rq, rk.transpose(1, 2)) / math.sqrt(self.hidden_dim)
+            route_scores = route_scores.masked_fill(key_padding_mask.unsqueeze(1), float('-inf'))
+            route_attn = torch.softmax(route_scores, dim=-1)                         # [B, K, M]
+            native_routed = torch.bmm(route_attn, native_kv_tensor)                  # [B, K, llm_dim]
+            graph_soft_tokens = graph_soft_tokens + self.native_res_scale * native_routed
+
         return graph_soft_tokens, q_latent
 
 
@@ -307,6 +383,9 @@ class QFormerGraphLLM(torch.nn.Module):
         self.kd_loss_type = getattr(args, 'kd_loss_type', 'jsd')
         self.include_desc = getattr(args, 'include_desc', False)
         self.ablation_mode = getattr(args, 'ablation_mode', 'full')
+        self.hint_dropout = float(getattr(args, 'hint_dropout', 0.0) or 0.0)
+        self.use_bidirectional_gnn = self.ablation_mode not in ('no_bidir', 'no_gnn', 'no_graph')
+        self._text_id_cache = {}
         self._warned_mrope_fallback = False
         self._kd_alignment_logged = False
 
@@ -459,7 +538,7 @@ class QFormerGraphLLM(torch.nn.Module):
 
         self._init_prompt_templates()
 
-        # 1. GNN Structural Encoder
+        # 1. GNN Structural Encoder + Learned Reverse-Edge Embedding for Bidirectional Message Passing
         self.graph_encoder = load_gnn_model[args.gnn_model_name](
             in_channels=args.gnn_in_dim,
             out_channels=args.gnn_hidden_dim,
@@ -468,6 +547,8 @@ class QFormerGraphLLM(torch.nn.Module):
             dropout=args.gnn_dropout,
             num_heads=args.gnn_num_heads,
         ).to(embed_device)
+        self.reverse_edge_emb = nn.Parameter(torch.empty(1, args.gnn_in_dim, device=embed_device))
+        nn.init.normal_(self.reverse_edge_emb, std=0.02)
 
         # 2. Compact Multi-Layer Directional Triplet-Aware Graph Q-Former
         self.qformer = GraphQFormerModule(
@@ -598,11 +679,84 @@ class QFormerGraphLLM(torch.nn.Module):
             return torch.cuda.amp.autocast(dtype=dtype)
         return contextlib.nullcontext()
 
+    def _embed_text_list_native(self, texts, device):
+        """
+        Maps a list of short node/edge strings to mean-pooled frozen LLM input word embeddings
+        using an in-RAM token-ID cache and a single vectorized embedding lookup (<0.15ms/batch).
+        """
+        if not texts:
+            return torch.zeros((0, self.llm_dim), device=device, dtype=torch.float32)
+
+        uniq = list(dict.fromkeys(texts))
+        u_to_idx = {s: idx for idx, s in enumerate(uniq)}
+        flat_ids = []
+        seg_ids = []
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+        for u_idx, s in enumerate(uniq):
+            tids = self._text_id_cache.get(s)
+            if tids is None:
+                tids = self.tokenizer.encode(s, add_special_tokens=False)[:24] if s else [pad_id]
+                if not tids:
+                    tids = [pad_id]
+                self._text_id_cache[s] = tids
+            flat_ids.extend(tids)
+            seg_ids.extend([u_idx] * len(tids))
+
+        with torch.no_grad():
+            ids_t = torch.tensor(flat_ids, dtype=torch.long, device=device)
+            seg_t = torch.tensor(seg_ids, dtype=torch.long, device=device)
+            tok_embs = self.word_embedding(ids_t).detach().float()
+            uniq_embs = scatter(tok_embs, seg_t, dim=0, reduce='mean', dim_size=len(uniq))
+            gather_idx = torch.tensor([u_to_idx[s] for s in texts], dtype=torch.long, device=device)
+            return uniq_embs.index_select(0, gather_idx)
+
+    def _compute_native_graph_embeds(self, samples, graphs):
+        if not self.qformer.use_native_res or 'node_texts' not in samples:
+            return None, None
+        node_lists = samples.get('node_texts')
+        edge_lists = samples.get('edge_texts')
+        if not node_lists:
+            return None, None
+        flat_nodes = [str(t) for sub in node_lists for t in sub]
+        if len(flat_nodes) != int(graphs.x.shape[0]):
+            return None, None
+        device = self._embed_device
+        nat_nodes = self._embed_text_list_native(flat_nodes, device)
+
+        num_edges = int(graphs.edge_attr.shape[0]) if (hasattr(graphs, 'edge_attr') and graphs.edge_attr is not None) else 0
+        if num_edges > 0 and edge_lists:
+            flat_edges = [str(t) for sub in edge_lists for t in sub]
+            if len(flat_edges) == num_edges:
+                nat_edges = self._embed_text_list_native(flat_edges, device)
+            else:
+                nat_edges = None
+        else:
+            nat_edges = torch.zeros((0, self.llm_dim), device=device, dtype=torch.float32) if num_edges == 0 else None
+        return nat_nodes, nat_edges
+
     def encode_graphs(self, samples):
         batch_size = len(samples['id'])
         graphs = samples['graph'].to(self._embed_device)
         if self.ablation_mode == 'no_gnn':
             n_embeds = graphs.x
+        elif (
+            self.use_bidirectional_gnn
+            and hasattr(graphs, 'edge_index')
+            and graphs.edge_index is not None
+            and graphs.edge_index.numel() > 0
+            and hasattr(graphs, 'edge_attr')
+            and graphs.edge_attr is not None
+            and graphs.edge_attr.numel() > 0
+        ):
+            # Bidirectional Relation-Aware GNN: fixes 0-in-degree hub blindness (82.7% of WebNLG graphs)
+            # while distinguishing outgoing vs incoming direction via learned `reverse_edge_emb`.
+            ei = graphs.edge_index.long()
+            rev_ei = torch.stack([ei[1], ei[0]], dim=0)
+            bidir_ei = torch.cat([ei, rev_ei], dim=1)
+            ea = graphs.edge_attr
+            rev_ea = ea + self.reverse_edge_emb.to(device=ea.device, dtype=ea.dtype)
+            bidir_ea = torch.cat([ea, rev_ea], dim=0)
+            n_embeds, _ = self.graph_encoder(graphs.x, bidir_ei, bidir_ea)
         else:
             n_embeds, _ = self.graph_encoder(graphs.x, graphs.edge_index.long(), graphs.edge_attr)
         g_embeds = scatter(n_embeds, graphs.batch, dim=0, reduce='mean', dim_size=batch_size)
@@ -612,7 +766,8 @@ class QFormerGraphLLM(torch.nn.Module):
         B, K, _ = q_latent.shape
         if K <= 1:
             return q_latent.new_zeros(())
-        q_norm = F.normalize(self.graph_itc_proj(q_latent.float()), p=2, dim=-1)
+        # Regularize q_latent directly (not graph_itc_proj) so diversity works even under ablation=no_itc
+        q_norm = F.normalize(q_latent.float(), p=2, dim=-1)
         gram = torch.bmm(q_norm, q_norm.transpose(1, 2))
         eye = torch.eye(K, device=gram.device, dtype=torch.bool).unsqueeze(0)
         off_diag = gram.masked_select(~eye)
@@ -667,6 +822,18 @@ class QFormerGraphLLM(torch.nn.Module):
                     if graph_sigs[j] == sig_i:
                         pos_mask[i, j] = True
                         pos_mask[j, i] = True
+        # Also prevent false-negative collisions when two samples share identical targets (e.g. ExplaGraphs/WebQSP)
+        raw_labels = samples.get('label', None)
+        if raw_labels is not None and len(raw_labels) == batch_size:
+            norm_lbls = [str(x).strip().lower() for x in raw_labels]
+            for i in range(batch_size):
+                li = norm_lbls[i]
+                if not li:
+                    continue
+                for j in range(i + 1, batch_size):
+                    if norm_lbls[j] == li:
+                        pos_mask[i, j] = True
+                        pos_mask[j, i] = True
 
         pos_mask_f = pos_mask.float()
         log_prob_g2t = F.log_softmax(logits, dim=1)
@@ -708,9 +875,18 @@ class QFormerGraphLLM(torch.nn.Module):
         """
         Tokenizes prompt inputs while preserving the FULL question when --include_desc
         is enabled (truncating ONLY `desc` to `max_txt_len`, matching G-Retriever so long
-        WebQSP subgraphs never chop off the question).
+        WebQSP subgraphs never chop off the question). Applies training-only hint dropout
+        when `--hint_dropout > 0` to eliminate entity-hint shortcut collapse.
         """
-        questions = self.tokenizer(samples["question"], add_special_tokens=False)
+        q_texts = samples["question"]
+        if self.training and self.hint_dropout > 0.0 and "question_no_hint" in samples:
+            no_hints = samples["question_no_hint"]
+            q_texts = [
+                no_hints[i] if random.random() < self.hint_dropout else q_texts[i]
+                for i in range(len(q_texts))
+            ]
+
+        questions = self.tokenizer(q_texts, add_special_tokens=False)
         if not self.include_desc or "desc" not in samples:
             return [q_ids[:self.max_txt_len] for q_ids in questions.input_ids]
 
@@ -741,31 +917,42 @@ class QFormerGraphLLM(torch.nn.Module):
             graphs, q_latent, graph_soft_tokens = None, None, None
         else:
             graphs, n_embeds, g_embeds = self.encode_graphs(samples)
-            graph_soft_tokens, q_latent = self.qformer(graphs, n_embeds, g_embeds)
+            nat_n, nat_e = self._compute_native_graph_embeds(samples, graphs)
+            graph_soft_tokens, q_latent = self.qformer(graphs, n_embeds, g_embeds, nat_n, nat_e)
             graph_soft_tokens = graph_soft_tokens.to(dtype=emb_dtype)
+
+        # Single vectorized H2D embedding lookup across all prompts and labels in batch
+        truncated_label_ids = [labels.input_ids[i][:self.max_new_tokens] for i in range(batch_size)]
+        q_lens = [len(ids) for ids in user_input_ids_list]
+        l_lens = [len(ids) for ids in truncated_label_ids]
+        flat_all_ids = [tid for ids in user_input_ids_list for tid in ids] + [tid for ids in truncated_label_ids for tid in ids]
+        if flat_all_ids:
+            flat_all_embeds = self.word_embedding(torch.tensor(flat_all_ids, dtype=torch.long, device=device))
+            all_splits = torch.split(flat_all_embeds, q_lens + l_lens, dim=0)
+            q_embeds_list = all_splits[:batch_size]
+            lbl_embeds_list = all_splits[batch_size:]
+        else:
+            empty_e = torch.zeros((0, self.llm_dim), device=device, dtype=emb_dtype)
+            q_embeds_list = [empty_e] * batch_size
+            lbl_embeds_list = [empty_e] * batch_size
 
         batch_inputs_embeds = []
         batch_attention_mask = []
         batch_label_input_ids = []
-        truncated_label_ids = []
         sample_prompt_lens = []
         sample_target_full_ids = []
         sample_pad_lens = []
 
         for i in range(batch_size):
             q_ids = user_input_ids_list[i]
-            lbl_ids = labels.input_ids[i][:self.max_new_tokens]
-            truncated_label_ids.append(lbl_ids)
-
-            q_embeds = self.word_embedding(torch.tensor(q_ids, dtype=torch.long, device=device))
-            lbl_embeds = self.word_embedding(torch.tensor(lbl_ids, dtype=torch.long, device=device))
+            lbl_ids = truncated_label_ids[i]
 
             parts = [prefix_embeds]
             num_graph_toks = 0
             if graph_soft_tokens is not None:
                 parts.append(graph_soft_tokens[i])
                 num_graph_toks = graph_soft_tokens[i].shape[0]
-            parts.extend([q_embeds, suffix_embeds, lbl_embeds, eos_embeds])
+            parts.extend([q_embeds_list[i], suffix_embeds, lbl_embeds_list[i], eos_embeds])
 
             inputs_embeds = torch.cat(parts, dim=0)
             prompt_len = len(self.prefix_ids) + num_graph_toks + len(q_ids) + len(self.suffix_ids)
@@ -795,18 +982,17 @@ class QFormerGraphLLM(torch.nn.Module):
             kwargs_forward = {
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
+                "position_ids": self._build_position_ids(attention_mask),
                 "return_dict": True,
                 "labels": label_input_ids,
             }
-            if self.is_vlm:
-                kwargs_forward["position_ids"] = self._build_position_ids(attention_mask)
 
             try:
                 outputs = self.model(**kwargs_forward)
             except Exception as e_fwd:
                 if "position_ids" in kwargs_forward:
                     if not self._warned_mrope_fallback:
-                        print(f"⚠️ Notice: 3D MRoPE position_ids fallback triggered ({e_fwd}); using default position_ids.")
+                        print(f"⚠️ Notice: custom position_ids fallback triggered ({e_fwd}); using default position_ids.")
                         self._warned_mrope_fallback = True
                     kwargs_forward.pop("position_ids", None)
                     outputs = self.model(**kwargs_forward)
@@ -868,7 +1054,8 @@ class QFormerGraphLLM(torch.nn.Module):
                 )
                 total_loss = total_loss + self.lambda_kd * kd_loss
 
-        if q_latent is not None:
+        # Keep validation loss strictly pure CLM loss for clean, batch-size-invariant checkpoint selection
+        if self.training and q_latent is not None:
             if batch_size > 1 and self.ablation_mode != 'no_itc' and self.lambda_itc > 0:
                 itc_loss = self.compute_contrastive_loss(q_latent, graphs, samples, truncated_label_ids)
                 total_loss = total_loss + self.lambda_itc * itc_loss
@@ -895,19 +1082,24 @@ class QFormerGraphLLM(torch.nn.Module):
             graph_soft_tokens = None
         else:
             graphs, n_embeds, g_embeds = self.encode_graphs(samples)
-            graph_soft_tokens, _ = self.qformer(graphs, n_embeds, g_embeds)
+            nat_n, nat_e = self._compute_native_graph_embeds(samples, graphs)
+            graph_soft_tokens, _ = self.qformer(graphs, n_embeds, g_embeds, nat_n, nat_e)
             graph_soft_tokens = graph_soft_tokens.to(dtype=emb_dtype)
+
+        q_lens = [len(ids) for ids in user_input_ids_list]
+        flat_q_ids = [tid for ids in user_input_ids_list for tid in ids]
+        if flat_q_ids:
+            q_embeds_list = torch.split(self.word_embedding(torch.tensor(flat_q_ids, dtype=torch.long, device=device)), q_lens, dim=0)
+        else:
+            q_embeds_list = [torch.zeros((0, self.llm_dim), device=device, dtype=emb_dtype)] * batch_size
 
         batch_inputs_embeds = []
         batch_attention_mask = []
         for i in range(batch_size):
-            q_ids = user_input_ids_list[i]
-            q_embeds = self.word_embedding(torch.tensor(q_ids, dtype=torch.long, device=device))
-
             parts = [prefix_embeds]
             if graph_soft_tokens is not None:
                 parts.append(graph_soft_tokens[i])
-            parts.extend([q_embeds, suffix_embeds])
+            parts.extend([q_embeds_list[i], suffix_embeds])
 
             inputs_embeds = torch.cat(parts, dim=0)
             batch_inputs_embeds.append(inputs_embeds)
@@ -961,7 +1153,9 @@ class QFormerGraphLLM(torch.nn.Module):
                 .split('<tool_call>')[0]
                 .strip()
             )
-            p_clean = p_clean.strip('"\'').replace(" .", ".").replace(" ,", ",").replace(" 's", "'s")
+            while len(p_clean) >= 2 and p_clean[0] == p_clean[-1] and p_clean[0] in ('"', "'"):
+                p_clean = p_clean[1:-1].strip()
+            p_clean = p_clean.replace(" .", ".").replace(" ,", ",").replace(" 's", "'s")
             pred.append(p_clean)
 
         return {

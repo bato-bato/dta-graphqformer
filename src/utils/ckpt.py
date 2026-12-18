@@ -24,6 +24,8 @@ def _build_run_stem(args):
     desc_tag = "_desc" if getattr(args, 'include_desc', False) else ""
     kd_active = bool(getattr(args, 'teacher_cache', '')) and ablation != 'no_kd' and getattr(args, 'lambda_kd', 0.0) > 0
     kd_tag = f"_kd_{getattr(args, 'kd_loss_type', 'jsd')}" if kd_active else ""
+    run_tag_raw = str(getattr(args, 'run_tag', '') or '').strip()
+    run_tag = f"_{run_tag_raw}" if run_tag_raw else ""
     return (
         f"model_name_{args.model_name}"
         f"_llm_model_name_{args.llm_model_name}"
@@ -34,7 +36,7 @@ def _build_run_stem(args):
         f"_patience_{args.patience}"
         f"_num_epochs_{args.num_epochs}"
         f"_seed{args.seed}"
-        f"{kd_tag}{ablation_tag}{hint_tag}{desc_tag}"
+        f"{kd_tag}{ablation_tag}{hint_tag}{desc_tag}{run_tag}"
     )
 
 
@@ -57,7 +59,11 @@ def get_stage1_canonical_path(args):
     ablation_tag = f"_{ablation}" if ablation and ablation != 'full' else ""
     qdim = getattr(args, 'qformer_hidden_dim', 768)
     qlayers = getattr(args, 'qformer_num_layers', 2)
-    return f"{out_dir}/stage1_{args.model_name}_{args.llm_model_name}_q{qdim}x{qlayers}{ablation_tag}_checkpoint_best.pth"
+    qtoks = getattr(args, 'num_query_tokens', 32)
+    qtok_tag = f"_k{qtoks}" if qtoks != 32 else ""
+    run_tag_raw = str(getattr(args, 'run_tag', '') or '').strip()
+    run_tag = f"_{run_tag_raw}" if run_tag_raw else ""
+    return f"{out_dir}/stage1_{args.model_name}_{args.llm_model_name}_q{qdim}x{qlayers}{qtok_tag}{ablation_tag}{run_tag}_checkpoint_best.pth"
 
 
 def find_stage1_checkpoint(args):
@@ -124,12 +130,16 @@ def _reload_best_model(model, args):
         else:
             ablation = getattr(args, 'ablation_mode', 'full')
             ablation_tag = f"_ablation_{ablation}" if ablation and ablation != 'full' else ""
+            hint_tag = "_nohint" if getattr(args, 'no_entity_hint', False) else ""
+            desc_tag = "_desc" if getattr(args, 'include_desc', False) else ""
             kd_active = bool(getattr(args, 'teacher_cache', '')) and ablation != 'no_kd' and getattr(args, 'lambda_kd', 0.0) > 0
             kd_tag = f"_kd_{getattr(args, 'kd_loss_type', 'jsd')}" if kd_active else ""
+            run_tag_raw = str(getattr(args, 'run_tag', '') or '').strip()
+            run_tag = f"_{run_tag_raw}" if run_tag_raw else ""
             pattern = (
                 f"{args.output_dir}/{args.dataset}/"
                 f"model_name_{args.model_name}_llm_model_name_{args.llm_model_name}"
-                f"_llm_frozen_{args.llm_frozen}*_seed{args.seed}{kd_tag}{ablation_tag}*checkpoint_best.pth"
+                f"_llm_frozen_{args.llm_frozen}*_seed{args.seed}{kd_tag}{ablation_tag}{hint_tag}{desc_tag}{run_tag}*checkpoint_best.pth"
             )
             matching_files = [
                 f for f in glob.glob(pattern)

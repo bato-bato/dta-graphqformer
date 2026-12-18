@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import torch
 import pandas as pd
@@ -5,6 +7,30 @@ from torch.utils.data import Dataset
 import datasets
 from tqdm import tqdm
 from src.dataset.utils.retrieval import retrieval_via_pcst
+
+
+def _parse_desc_node_edge_texts(desc):
+    """Parses node_attr and human-readable edge_attr lists aligned 1-to-1 with PCST `subg`."""
+    node_texts, edge_texts = [], []
+    if not desc:
+        return node_texts, edge_texts
+    parts = desc.replace("\r\n", "\n").split("\n\n", 1)
+    if parts:
+        reader = csv.reader(io.StringIO(parts[0]))
+        header = next(reader, None)
+        attr_idx = header.index("node_attr") if (header and "node_attr" in header) else 1
+        for row in reader:
+            if len(row) > attr_idx:
+                node_texts.append(row[attr_idx].strip())
+    if len(parts) > 1:
+        reader = csv.reader(io.StringIO(parts[1]))
+        header = next(reader, None)
+        attr_idx = header.index("edge_attr") if (header and "edge_attr" in header) else 1
+        for row in reader:
+            if len(row) > attr_idx:
+                rel = row[attr_idx].strip().replace(".", " ").replace("_", " ")
+                edge_texts.append(" ".join(rel.split()))
+    return node_texts, edge_texts
 
 model_name = 'sbert'
 path = 'dataset/webqsp'
@@ -36,6 +62,7 @@ class WebQSPDataset(Dataset):
         graph = torch.load(f'{cached_graph}/{index}.pt', weights_only=False)
         with open(f'{cached_desc}/{index}.txt', 'r', encoding='utf-8') as f:
             desc = f.read()
+        node_texts, edge_texts = _parse_desc_node_edge_texts(desc)
         label = ('|').join(data['answer']).lower()
 
         return {
@@ -44,6 +71,8 @@ class WebQSPDataset(Dataset):
             'label': label,
             'graph': graph,
             'desc': desc,
+            'node_texts': node_texts,
+            'edge_texts': edge_texts,
         }
 
     def get_idx_split(self):

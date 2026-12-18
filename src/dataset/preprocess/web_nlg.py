@@ -320,6 +320,10 @@ def step_two(total_samples):
     zero_emb = torch.zeros(emb_dim, dtype=torch.float32)
 
     os.makedirs(f'{path}/graphs', exist_ok=True)
+    x_chunks, e_chunks, y_chunks, ei_chunks = [], [], [], []
+    node_ptrs, edge_ptrs = [0], [0]
+    node_texts_flat, edge_texts_flat = [], []
+
     for i, (n_texts, e_texts, src_list, dst_list, t_text) in enumerate(tqdm(cached_tables, desc="Saving PyG graphs")):
         x = torch.stack([text_to_emb[t] for t in n_texts], dim=0).clone() if n_texts else torch.zeros((0, emb_dim))
         e = torch.stack([text_to_emb[t] for t in e_texts], dim=0).clone() if e_texts else torch.zeros((0, emb_dim))
@@ -328,6 +332,29 @@ def step_two(total_samples):
         edge_index = torch.tensor([src_list, dst_list], dtype=torch.long)
         data = Data(x=x, edge_index=edge_index, edge_attr=e, y_emb=y_emb, num_nodes=len(n_texts))
         torch.save(data, f'{path}/graphs/{i}.pt')
+
+        x_chunks.append(x.to(dtype=torch.float16))
+        e_chunks.append(e.to(dtype=torch.float16))
+        y_chunks.append(y_emb.to(dtype=torch.float16))
+        ei_chunks.append(edge_index.to(dtype=torch.int32))
+        node_texts_flat.extend(n_texts)
+        edge_texts_flat.extend(e_texts)
+        node_ptrs.append(node_ptrs[-1] + len(n_texts))
+        edge_ptrs.append(edge_ptrs[-1] + len(e_texts))
+
+    packed_path = f'{path}/packed_webnlg.pt'
+    print(f"Packing flat O(1) cache '{packed_path}' for instant multi-run loading...")
+    torch.save({
+        'x_all': torch.cat(x_chunks, dim=0) if x_chunks else torch.zeros((0, emb_dim), dtype=torch.float16),
+        'e_all': torch.cat(e_chunks, dim=0) if e_chunks else torch.zeros((0, emb_dim), dtype=torch.float16),
+        'y_all': torch.cat(y_chunks, dim=0) if y_chunks else torch.zeros((0, emb_dim), dtype=torch.float16),
+        'edge_index_all': torch.cat(ei_chunks, dim=1) if ei_chunks else torch.zeros((2, 0), dtype=torch.int32),
+        'node_ptrs': torch.tensor(node_ptrs, dtype=torch.long),
+        'edge_ptrs': torch.tensor(edge_ptrs, dtype=torch.long),
+        'node_texts_flat': node_texts_flat,
+        'edge_texts_flat': edge_texts_flat,
+    }, packed_path)
+    print(f"✅ Saved packed WebNLG cache ({os.path.getsize(packed_path) / (1024 ** 2):.1f} MB)!")
 
 
 if __name__ == '__main__':

@@ -3,6 +3,7 @@ import json
 import torch
 import pandas as pd
 from torch.utils.data import Dataset
+from torch_geometric.data import Data
 
 path = 'dataset/web_nlg'
 
@@ -60,6 +61,15 @@ class WebNLGDataset(Dataset):
         with open(f'{path}/raw_data.json', 'r', encoding='utf-8') as f:
             self.dataset = json.load(f)
 
+        # Fast O(1) flat packed cache eliminates reading 116k tiny CSV/PT files per run (~3-4 min saved/run)
+        self._packed = None
+        packed_path = f'{path}/packed_webnlg.pt'
+        if os.path.exists(packed_path):
+            blob = torch.load(packed_path, map_location='cpu', weights_only=False)
+            if len(blob.get('node_ptrs', [])) == len(self.dataset) + 1:
+                self._packed = blob
+                print(f"⚡ Loaded fast packed WebNLG cache: {packed_path} ({len(self.dataset):,} graphs)")
+
         if teacher_cache_path:
             if not os.path.exists(teacher_cache_path):
                 raise FileNotFoundError(
@@ -80,44 +90,84 @@ class WebNLGDataset(Dataset):
     def __getitem__(self, index):
         sample = self.dataset[index]
 
-        nodes_path = f'{path}/nodes/{index}.csv'
-        edges_path = f'{path}/edges/{index}.csv'
-        if os.path.exists(nodes_path) and os.path.exists(edges_path):
-            nodes = pd.read_csv(nodes_path)
-            edges = pd.read_csv(edges_path)
-            desc = nodes.to_csv(index=False) + '\n' + edges.to_csv(index=False, columns=['src', 'edge_attr', 'dst'])
-            node_names = ", ".join(nodes['node_attr'].fillna('').astype(str).unique().tolist())
-        else:
-            desc = ''
-            node_names = ''
+        if self._packed is not None:
+            ns = int(self._packed['node_ptrs'][index])
+            ne = int(self._packed['node_ptrs'][index + 1])
+            es = int(self._packed['edge_ptrs'][index])
+            ee = int(self._packed['edge_ptrs'][index + 1])
+            node_texts = self._packed['node_texts_flat'][ns:ne]
+            edge_texts = self._packed['edge_texts_flat'][es:ee]
+            edge_index = self._packed['edge_index_all'][:, es:ee].long()
+            graph = Data(
+                x=self._packed['x_all'][ns:ne].float(),
+                edge_index=edge_index,
+                edge_attr=self._packed['e_all'][es:ee].float(),
+                y_emb=self._packed['y_all'][index:index + 1].float(),
+                num_nodes=ne - ns,
+            )
+            def _csv_esc(val):
+                s = str(val)
+                if any(ch in s for ch in (',', '"', '\n', '\r')):
+                    return '"' + s.replace('"', '""') + '"'
+                return s
 
+            node_names = ", ".join(dict.fromkeys(node_texts))
+            n_lines = ["node_id,node_attr"] + [
+                f"{nid},{_csv_esc(nt)}" for nid, nt in enumerate(node_texts)
+            ]
+            src_l = edge_index[0].tolist()
+            dst_l = edge_index[1].tolist()
+            e_lines = ["src,edge_attr,dst"] + [
+                f"{s},{_csv_esc(et)},{d}" for s, et, d in zip(src_l, edge_texts, dst_l)
+            ]
+            desc = "\n".join(n_lines) + "\n\n" + "\n".join(e_lines)
+        else:
+            nodes_path = f'{path}/nodes/{index}.csv'
+            edges_path = f'{path}/edges/{index}.csv'
+            if os.path.exists(nodes_path) and os.path.exists(edges_path):
+                nodes = pd.read_csv(nodes_path)
+                edges = pd.read_csv(edges_path)
+                desc = nodes.to_csv(index=False) + '\n' + edges.to_csv(index=False, columns=['src', 'edge_attr', 'dst'])
+                node_texts = nodes['node_attr'].fillna('').astype(str).tolist()
+                edge_texts = edges['edge_attr'].fillna('').astype(str).tolist()
+                node_names = ", ".join(dict.fromkeys(node_texts))
+            else:
+                desc = ''
+                node_texts = []
+                edge_texts = []
+                node_names = ''
+
+            graph_path = f'{path}/graphs/{index}.pt'
+            if not os.path.exists(graph_path):
+                raise FileNotFoundError(
+                    f"Preprocessed graph '{graph_path}' not found. "
+                    f"Please run `python -m src.dataset.preprocess.web_nlg` first."
+                )
+            graph = torch.load(graph_path, weights_only=False)
+
+        question_no_hint = f'Instruction: {self.prompt}\nOutput: '
         if self.use_entity_hint and node_names:
             question = (
                 f'Instruction: Please generate a natural language sentence describing the '
                 f'knowledge graph connecting the entities ({node_names}).\nOutput: '
             )
         else:
-            question = f'Instruction: {self.prompt}\nOutput: '
+            question = question_no_hint
 
         refs = _extract_references_from_sample(sample)
         label = refs[0]
 
-        graph_path = f'{path}/graphs/{index}.pt'
-        if not os.path.exists(graph_path):
-            raise FileNotFoundError(
-                f"Preprocessed graph '{graph_path}' not found. "
-                f"Please run `python -m src.dataset.preprocess.web_nlg` first."
-            )
-        graph = torch.load(graph_path, weights_only=False)
-
         return {
             'id': index,
             'question': question,
+            'question_no_hint': question_no_hint,
             'label': label,
             'all_labels': refs,
             'graph': graph,
             'graph_sig': _canonical_graph_signature(sample.get('triplets', [])),
             'desc': desc,
+            'node_texts': node_texts,
+            'edge_texts': edge_texts,
             'teacher_topk': self.teacher_cache.get(index) if self.teacher_cache is not None else None,
         }
 

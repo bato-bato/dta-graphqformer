@@ -64,33 +64,32 @@ def compute_topk_kd_loss_torch(
     idx = teacher_topk_indices.to(device=z_s.device, dtype=torch.long)  # [L, K]
     z_t_topk = teacher_topk_values.to(device=z_s.device, dtype=torch.float32) / tau
 
-    # Student (K+1) distribution with exact full-vocab tail bucket
-    log_p_s_topk = torch.gather(log_p_s_full, dim=-1, index=idx)  # [L, K]
-    p_s_topk = log_p_s_topk.exp()                                 # [L, K]
+    # Student (K+1) distribution keeping exact log_p_s_topk gradients even for tiny probabilities
+    log_p_s_topk = torch.gather(log_p_s_full, dim=-1, index=idx)          # [L, K]
+    p_s_topk = log_p_s_topk.exp()                                         # [L, K]
     p_s_tail = (1.0 - p_s_topk.sum(dim=-1, keepdim=True)).clamp(min=eps)  # [L, 1]
-    p_s = torch.cat([p_s_topk, p_s_tail], dim=-1).clamp(min=eps)
-    p_s = p_s / p_s.sum(dim=-1, keepdim=True)
-    log_p_s = p_s.log()
+    log_p_s = F.log_softmax(torch.cat([log_p_s_topk, p_s_tail.log()], dim=-1), dim=-1)
+    p_s = log_p_s.exp()
 
     # Teacher (K+1) distribution on matching Top-K + tail floor
-    p_t_topk = F.softmax(z_t_topk, dim=-1) * (1.0 - eps)          # [L, K]
-    p_t_tail = torch.full_like(p_s_tail, eps)                     # [L, 1]
-    p_t = torch.cat([p_t_topk, p_t_tail], dim=-1).clamp(min=eps)
-    p_t = p_t / p_t.sum(dim=-1, keepdim=True)
-    log_p_t = p_t.log()
+    log_p_t_topk = F.log_softmax(z_t_topk, dim=-1) + math.log(max(1e-12, 1.0 - eps))  # [L, K]
+    log_p_t_tail = torch.full_like(p_s_tail, math.log(eps))                           # [L, 1]
+    log_p_t = F.log_softmax(torch.cat([log_p_t_topk, log_p_t_tail], dim=-1), dim=-1)
+    p_t = log_p_t.exp()
 
     if loss_type == "forward_kl":
         # KL(P_T || P_S) = sum P_T * (log P_T - log P_S)
-        div = (p_t * (log_p_t - log_p_s)).sum(dim=-1).clamp(min=0.0)
+        term = torch.where(p_t > 0, p_t * (log_p_t - log_p_s), torch.zeros_like(p_t))
+        div = term.sum(dim=-1).clamp(min=0.0)
     elif loss_type == "reverse_kl":
         # KL(P_S || P_T) = sum P_S * (log P_S - log P_T)
-        div = (p_s * (log_p_s - log_p_t)).sum(dim=-1).clamp(min=0.0)
+        term = torch.where(p_s > 0, p_s * (log_p_s - log_p_t), torch.zeros_like(p_s))
+        div = term.sum(dim=-1).clamp(min=0.0)
     elif loss_type == "jsd":
-        # JSD(P_T || P_S) = 0.5 * KL(P_T || M) + 0.5 * KL(P_S || M), M = 0.5 * (P_T + P_S)
-        m = (0.5 * (p_t + p_s)).clamp(min=eps)
-        log_m = m.log()
-        kl_t = (p_t * (log_p_t - log_m)).sum(dim=-1).clamp(min=0.0)
-        kl_s = (p_s * (log_p_s - log_m)).sum(dim=-1).clamp(min=0.0)
+        # Exact log-space mixture: log M = log((P_T + P_S) / 2) = logaddexp(log P_T, log P_S) - ln 2
+        log_m = torch.logaddexp(log_p_t, log_p_s) - math.log(2.0)
+        kl_t = torch.where(p_t > 0, p_t * (log_p_t - log_m), torch.zeros_like(p_t)).sum(dim=-1).clamp(min=0.0)
+        kl_s = torch.where(p_s > 0, p_s * (log_p_s - log_m), torch.zeros_like(p_s)).sum(dim=-1).clamp(min=0.0)
         div = 0.5 * (kl_t + kl_s)
     else:
         raise ValueError(f"Unsupported kd_loss_type '{loss_type}'. Choose from 'jsd', 'forward_kl', 'reverse_kl'.")

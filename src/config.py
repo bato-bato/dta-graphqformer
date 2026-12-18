@@ -18,9 +18,13 @@ def parse_args_llama():
 
     parser.add_argument("--dataset", type=str, default='expla_graphs')
     parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--graph_lr", type=float, default=0.0, help="Optional separate LR for GNN/Q-Former/projector (0 = same as --lr)")
     parser.add_argument("--wd", type=float, default=0.05)
     parser.add_argument("--patience", type=float, default=2)
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Gradient clipping norm")
+    parser.add_argument("--lora_warmup_ratio", type=float, default=0.0, help="Fraction of Stage 2 steps to keep LoRA frozen while warm-starting graph adapter (e.g. 0.25)")
+    parser.add_argument("--hint_dropout", type=float, default=0.0, help="Training-only probability of dropping WebNLG entity hint to prevent text-shortcut collapse (e.g. 0.3)")
+    parser.add_argument("--run_tag", type=str, default="", help="Optional suffix tag for checkpoint and prediction filenames (e.g. 'v3')")
 
     # Model Training
     parser.add_argument("--batch_size", type=int, default=8)
@@ -112,7 +116,7 @@ def parse_args_llama():
         "--ablation_mode",
         type=str,
         default="full",
-        choices=["full", "no_graph", "no_gnn", "no_triplets", "no_role_emb", "no_itc", "no_div", "no_kd"],
+        choices=["full", "no_graph", "no_gnn", "no_triplets", "no_role_emb", "no_itc", "no_div", "no_kd", "no_native_res", "no_bidir"],
         help="Controlled ablation study mode for QFormerGraphLLM",
     )
     parser.add_argument(

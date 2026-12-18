@@ -27,6 +27,8 @@ class ExplaGraphsDataset(Dataset):
         nodes = pd.read_csv(f'{PATH}/nodes/{index}.csv')
         edges = pd.read_csv(f'{PATH}/edges/{index}.csv')
         desc = nodes.to_csv(index=False)+'\n'+edges.to_csv(index=False)
+        node_texts = nodes['node_attr'].fillna('').astype(str).tolist() if 'node_attr' in nodes.columns else []
+        edge_texts = edges['edge_attr'].fillna('').astype(str).tolist() if 'edge_attr' in edges.columns else []
 
         return {
             'id': index,
@@ -34,6 +36,8 @@ class ExplaGraphsDataset(Dataset):
             'desc': desc,
             'graph': graph,
             'question': question,
+            'node_texts': node_texts,
+            'edge_texts': edge_texts,
         }
 
     def get_idx_split(self):

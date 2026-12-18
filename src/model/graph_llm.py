@@ -265,11 +265,14 @@ class GraphLLM(torch.nn.Module):
         inputs_embeds = torch.stack(batch_inputs_embeds, dim=0).to(device=device, dtype=emb_dtype)
         attention_mask = torch.tensor(batch_attention_mask, dtype=torch.long, device=device)
         label_input_ids = torch.tensor(batch_label_input_ids, dtype=torch.long, device=device)
+        position_ids = attention_mask.long().cumsum(-1) - 1
+        position_ids.masked_fill_(attention_mask == 0, 0)
 
         with self.maybe_autocast():
             outputs = self.model(
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
                 return_dict=True,
                 labels=label_input_ids,
             )

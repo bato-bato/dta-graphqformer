@@ -67,6 +67,32 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
                     used_names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
                     self.assertNotIn("test_dataset", used_names)
 
+    def test_v3_architectural_and_micro_bug_guards(self):
+        def _read(rel_path):
+            with open(os.path.join(REPO_ROOT, rel_path), "r", encoding="utf-8") as fh:
+                return fh.read()
+
+        # 1. seed.py must not set cudnn.benchmark = True alongside deterministic = True
+        seed_src = _read(os.path.join("src", "utils", "seed.py"))
+        self.assertIn("cudnn.benchmark = False", seed_src)
+        self.assertIn("manual_seed_all", seed_src)
+
+        # 2. qformer_graph_llm.py must keep eval() val_loss pure CLM, pass position_ids, and include Bidir + NS-RCA
+        qf_src = _read(os.path.join("src", "model", "qformer_graph_llm.py"))
+        self.assertIn("if self.training and q_latent is not None:", qf_src)
+        self.assertIn('"position_ids": self._build_position_ids(attention_mask)', qf_src)
+        self.assertIn("reverse_edge_emb", qf_src)
+        self.assertIn("native_res_scale", qf_src)
+        self.assertNotIn("p_clean.strip('\"\\'')", qf_src)
+
+        # 3. graph_llm.py must also pass position_ids for train/eval RoPE alignment
+        gl_src = _read(os.path.join("src", "model", "graph_llm.py"))
+        self.assertIn("position_ids=position_ids", gl_src)
+
+        # 4. ckpt.py fallback glob must include hint_tag, desc_tag, and run_tag
+        ckpt_src = _read(os.path.join("src", "utils", "ckpt.py"))
+        self.assertIn("{kd_tag}{ablation_tag}{hint_tag}{desc_tag}{run_tag}", ckpt_src)
+
     def test_webnlg_preprocess_clones_y_emb_storage(self):
         p = os.path.join(REPO_ROOT, "src", "dataset", "preprocess", "web_nlg.py")
         with open(p, "r", encoding="utf-8") as f:
@@ -75,6 +101,7 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
         self.assertIn("normalize_kg_text", src)
         self.assertIn("local_raw_path", src)
         self.assertIn("hf_hub_download", src)
+        self.assertIn("packed_webnlg.pt", src)
 
     def test_lm_modeling_has_no_top_level_gensim_import(self):
         p = os.path.join(REPO_ROOT, "src", "utils", "lm_modeling.py")
@@ -191,9 +218,18 @@ class TestLRSchedule(unittest.TestCase):
         self.assertEqual(args_kd.max_val_samples, 0)
         self.assertEqual(args_kd.max_test_samples, 0)
 
-        with patch.object(sys, "argv", ["train.py", "--max_train_samples", "16", "--max_val_samples", "8", "--max_test_samples", "4"]):
+        with patch.object(sys, "argv", [
+            "train.py", "--max_train_samples", "16", "--max_val_samples", "8", "--max_test_samples", "4",
+            "--graph_lr", "1.5e-4", "--lora_warmup_ratio", "0.25", "--hint_dropout", "0.3",
+            "--run_tag", "v3", "--ablation_mode", "no_native_res",
+        ]):
             args_sm = parse_args_llama()
         self.assertEqual((args_sm.max_train_samples, args_sm.max_val_samples, args_sm.max_test_samples), (16, 8, 4))
+        self.assertAlmostEqual(args_sm.graph_lr, 1.5e-4)
+        self.assertAlmostEqual(args_sm.lora_warmup_ratio, 0.25)
+        self.assertAlmostEqual(args_sm.hint_dropout, 0.3)
+        self.assertEqual(args_sm.run_tag, "v3")
+        self.assertEqual(args_sm.ablation_mode, "no_native_res")
 
     def test_kb_llm_strong_models_and_qwen3_think_stripping(self):
         from src.utils.kb_llm import MODEL_MAP, strip_thinking_blocks
@@ -232,6 +268,22 @@ class TestLRSchedule(unittest.TestCase):
         args_eq = types.SimpleNamespace(warmup_epochs=2.0, num_epochs=2.0)
         lr_eq = adjust_learning_rate(pg, 1e-4, 2.0, args_eq)
         self.assertTrue(math.isfinite(lr_eq))
+
+        # Differential LR + Progressive LoRA Warm-Start schedule
+        from src.utils.lr_schedule import adjust_optimizer_lrs
+        args_v3 = types.SimpleNamespace(lr=2e-5, warmup_epochs=0.2, num_epochs=2.0)
+        fake_opt = types.SimpleNamespace(param_groups=[
+            {"lr": 0.0, "base_lr": 1.5e-4, "start_epoch": 0.0},
+            {"lr": 0.0, "base_lr": 2e-5, "start_epoch": 0.5},
+        ])
+        lrs_early = adjust_optimizer_lrs(fake_opt, 0.25, args_v3)
+        self.assertGreater(lrs_early[0], 1e-4)
+        self.assertEqual(lrs_early[1], 0.0)  # LoRA held at 0 during warm-start!
+        lrs_mid = adjust_optimizer_lrs(fake_opt, 0.70, args_v3)
+        self.assertAlmostEqual(lrs_mid[1], 2e-5, places=8)
+        lrs_end = adjust_optimizer_lrs(fake_opt, 2.0, args_v3)
+        self.assertLess(lrs_end[1], 2e-5)
+        self.assertGreater(lrs_end[1], 0.0)
 
 
 class TestWebNLGEvaluationMetrics(unittest.TestCase):
@@ -456,7 +508,7 @@ class TestTorchGraphQFormerMath(unittest.TestCase):
         n_emb = torch.randn(4, 64)
         g_emb = torch.randn(2, 64)
 
-        for abl in ("full", "no_gnn", "no_triplets", "no_role_emb"):
+        for abl in ("full", "no_gnn", "no_triplets", "no_role_emb", "no_native_res", "no_bidir"):
             qf = GraphQFormerModule(
                 gnn_in_dim=64,
                 gnn_hidden_dim=64,
@@ -476,6 +528,28 @@ class TestTorchGraphQFormerMath(unittest.TestCase):
             self.assertLess(float(soft_toks.std().item()), 0.15)
             loss = soft_toks.sum() + q_lat.sum()
             loss.backward()
+
+        # Verify NS-RCA (Native-Space Residual Cross-Attention) with both edges and 0-edge graph
+        qf_ns = GraphQFormerModule(
+            gnn_in_dim=64, gnn_hidden_dim=64, llm_dim=256, hidden_dim=128,
+            num_query_tokens=8, num_layers=2, num_heads=4, target_embed_std=0.02, ablation_mode="full",
+        )
+        nat_n = torch.randn(4, 256) * 0.02
+        nat_e = torch.randn(3, 256) * 0.02
+        soft_ns, q_ns = qf_ns(batch, n_emb, g_emb, native_node_embeds=nat_n, native_edge_embeds=nat_e)
+        self.assertEqual(soft_ns.shape, (2, 8, 256))
+        self.assertTrue(torch.isfinite(soft_ns).all())
+        (soft_ns.sum() + q_ns.sum()).backward()
+        self.assertIsNotNone(qf_ns.route_q.weight.grad)
+        self.assertIsNotNone(qf_ns.native_res_scale.grad)
+        self.assertIsNotNone(qf_ns.native_triplet_edge_logit.grad)
+
+        # 0-edge graph with NS-RCA must not crash
+        g0 = Data(x=torch.randn(2, 64), edge_index=torch.zeros((2, 0), dtype=torch.long), edge_attr=torch.zeros((0, 64)))
+        b0 = Batch.from_data_list([g0])
+        soft_0, _ = qf_ns(b0, torch.randn(2, 64), torch.randn(1, 64), native_node_embeds=torch.randn(2, 256) * 0.02, native_edge_embeds=torch.zeros((0, 256)))
+        self.assertEqual(soft_0.shape, (1, 8, 256))
+        self.assertTrue(torch.isfinite(soft_0).all())
 
     def test_torch_topk_kd_matches_reference_and_backprops(self):
         from src.utils.kd_loss import (

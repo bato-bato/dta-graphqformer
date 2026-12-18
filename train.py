@@ -25,7 +25,70 @@ from src.utils.ckpt import (
 )
 from src.utils.collate import collate_fn
 from src.utils.seed import seed_everything
-from src.utils.lr_schedule import adjust_learning_rate
+from src.utils.lr_schedule import adjust_optimizer_lrs
+
+
+def _build_optimizer_and_groups(model, args):
+    """
+    Builds AdamW with:
+      1. Clean decay / no_decay split (never decays LayerNorm, biases, query/role/type/scale params),
+      2. Optional differential learning rates (--graph_lr for GNN/Q-Former vs --lr for LoRA),
+      3. Optional progressive LoRA warm-start (--lora_warmup_ratio > 0 keeps LoRA frozen initially).
+    """
+    no_decay_keywords = (
+        "bias", "norm", ".ln", "_ln", "role_emb", "token_type_emb", "query_tokens",
+        "reverse_edge_emb", "logit_scale", "native_res_scale", "native_triplet_edge_logit",
+    )
+    base_lora_lr = float(args.lr)
+    req_graph_lr = float(getattr(args, 'graph_lr', 0.0) or 0.0)
+    base_graph_lr = req_graph_lr if req_graph_lr > 0.0 else base_lora_lr
+
+    graph_decay, graph_no_decay = [], []
+    lora_decay, lora_no_decay = [], []
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        lname = name.lower()
+        is_lora = ("lora_" in lname) or name.startswith("model.")
+        is_no_decay = (p.ndim < 2) or any(k in lname for k in no_decay_keywords)
+        if is_lora:
+            (lora_no_decay if is_no_decay else lora_decay).append(p)
+        else:
+            (graph_no_decay if is_no_decay else graph_decay).append(p)
+
+    graph_params = graph_decay + graph_no_decay
+    lora_params = lora_decay + lora_no_decay
+    all_params = graph_params + lora_params
+    if not all_params:
+        raise RuntimeError("No trainable parameters found! Check --llm_frozen and --ablation_mode.")
+
+    lora_ratio = min(0.9, max(0.0, float(getattr(args, 'lora_warmup_ratio', 0.0) or 0.0)))
+    can_warmstart = (
+        getattr(args, 'stage', 2) == 2
+        and getattr(args, 'ablation_mode', 'full') != 'no_graph'
+        and lora_ratio > 0.0
+        and len(graph_params) > 0
+        and len(lora_params) > 0
+    )
+    lora_start_epoch = lora_ratio * float(args.num_epochs) if can_warmstart else 0.0
+
+    param_groups = []
+    if graph_decay:
+        param_groups.append({'params': graph_decay, 'lr': base_graph_lr, 'base_lr': base_graph_lr, 'weight_decay': args.wd, 'start_epoch': 0.0, 'group_name': 'graph_decay'})
+    if graph_no_decay:
+        param_groups.append({'params': graph_no_decay, 'lr': base_graph_lr, 'base_lr': base_graph_lr, 'weight_decay': 0.0, 'start_epoch': 0.0, 'group_name': 'graph_no_decay'})
+    if lora_decay:
+        param_groups.append({'params': lora_decay, 'lr': 0.0 if can_warmstart else base_lora_lr, 'base_lr': base_lora_lr, 'weight_decay': args.wd, 'start_epoch': lora_start_epoch, 'group_name': 'lora_decay'})
+    if lora_no_decay:
+        param_groups.append({'params': lora_no_decay, 'lr': 0.0 if can_warmstart else base_lora_lr, 'base_lr': base_lora_lr, 'weight_decay': 0.0, 'start_epoch': lora_start_epoch, 'group_name': 'lora_no_decay'})
+
+    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
+    print(
+        f"⚙️ Optimizer groups: graph={len(graph_params)} tensors (lr={base_graph_lr:g}), "
+        f"lora={len(lora_params)} tensors (lr={base_lora_lr:g}, warm_start_until_ep={lora_start_epoch:.2f})"
+    )
+    return optimizer, all_params, lora_params, lora_start_epoch
 
 
 def _cleanup_cuda():
@@ -157,15 +220,8 @@ def main(args):
                 print(f"⚠️ Warning: Could not load Stage 1 checkpoint due to architecture shape mismatch:\n{e_load}")
                 print("⚠️ Please run Stage 1 with matching --llm_model_name / --qformer_hidden_dim / --qformer_num_layers!")
 
-    # Step 4: Set Optimizer
-    params = [p for _, p in model.named_parameters() if p.requires_grad]
-    if len(params) == 0:
-        raise RuntimeError("No trainable parameters found! Check --llm_frozen and --ablation_mode.")
-
-    optimizer = torch.optim.AdamW(
-        [{'params': params, 'lr': args.lr, 'weight_decay': args.wd}],
-        betas=(0.9, 0.95),
-    )
+    # Step 4: Set Optimizer (Differential LR + Clean No-Decay + Progressive LoRA Warm-Start)
+    optimizer, params, lora_params, lora_start_epoch = _build_optimizer_and_groups(model, args)
 
     start_epoch = 0
     best_val_loss = float('inf')
@@ -196,8 +252,17 @@ def main(args):
     progress_bar = tqdm(range(num_training_steps))
     global_step = start_epoch * len(train_loader)
 
+    lora_currently_frozen = False
+    if lora_start_epoch > 0.0 and start_epoch < lora_start_epoch and lora_params:
+        for p in lora_params:
+            p.requires_grad = False
+        lora_currently_frozen = True
+        print(f"🔒 [Progressive Warm-Start] Holding LoRA frozen until epoch {lora_start_epoch:.2f} to warm-start GNN/Q-Former/Projector...")
+
     for epoch in range(start_epoch, args.num_epochs):
         model.train()
+        if (args.llm_frozen == 'True' or lora_currently_frozen) and hasattr(model, 'model'):
+            model.model.eval()
         epoch_loss = 0.0
         valid_train_steps = 0
         accum_loss = 0.0
@@ -206,6 +271,15 @@ def main(args):
 
         optimizer.zero_grad()
         for step, batch in enumerate(train_loader):
+            epoch_progress = (step + 1) / max(1, len(train_loader)) + epoch
+            if lora_currently_frozen and micro_steps_in_accum == 0 and epoch_progress >= lora_start_epoch:
+                for p in lora_params:
+                    p.requires_grad = True
+                lora_currently_frozen = False
+                if hasattr(model, 'model'):
+                    model.model.train()
+                print(f"\n🔓 [Progressive Warm-Start] Unfroze LoRA adapters at epoch {epoch_progress:.2f}!")
+
             global_step += 1
             if args.stage == 1:
                 loss = model.forward_stage1(batch)
@@ -238,12 +312,11 @@ def main(args):
                             p.grad.mul_(scale_fix)
 
                 clip_grad_norm_(params, args.max_grad_norm)
-                epoch_progress = (step + 1) / max(1, len(train_loader)) + epoch
-                adjust_learning_rate(optimizer.param_groups[0], args.lr, epoch_progress, args)
+                lrs = adjust_optimizer_lrs(optimizer, epoch_progress, args)
                 optimizer.step()
                 optimizer.zero_grad()
 
-                lr = optimizer.param_groups[0]["lr"]
+                lr = max(lrs) if lrs else optimizer.param_groups[0]["lr"]
                 wandb.log({
                     'Lr': lr,
                     'Accum Loss': accum_loss / micro_steps_in_accum,
@@ -276,6 +349,8 @@ def main(args):
                             print(f"    🤖 Pred  : {val_out['pred'][idx_i]}")
                         print("-" * 75 + "\n")
                     model.train()
+                    if (args.llm_frozen == 'True' or lora_currently_frozen) and hasattr(model, 'model'):
+                        model.model.eval()
 
             progress_bar.update(1)
 
@@ -329,7 +404,14 @@ def main(args):
         # Batched Corpus Multi-Ref BLEU-4 & ROUGE-L on validation set (WebNLG Stage 2 only)
         if args.stage == 2 and args.dataset == 'web_nlg' and len(val_dataset) > 0:
             max_val = getattr(args, 'val_eval_samples', 200)
-            val_eval_subset = val_dataset if (max_val <= 0 or max_val >= len(val_dataset)) else val_dataset[:max_val]
+            if max_val <= 0 or max_val >= len(val_dataset):
+                val_eval_subset = val_dataset
+            elif max_val == 1:
+                val_eval_subset = [val_dataset[0]]
+            else:
+                # Evenly strided sampling across all DBpedia categories & 1-7 triplet lengths
+                stride_idx = [int(round(i * (len(val_dataset) - 1) / (max_val - 1))) for i in range(max_val)]
+                val_eval_subset = [val_dataset[i] for i in stride_idx]
             val_eval_loader = DataLoader(
                 val_eval_subset,
                 batch_size=args.eval_batch_size,
@@ -374,6 +456,10 @@ def main(args):
         if math.isfinite(mean_val_loss) and mean_val_loss < best_val_loss:
             best_val_loss = mean_val_loss
             best_epoch = epoch
+            # Ensure LoRA weights are marked requires_grad=True during checkpoint save so they are never omitted
+            if lora_currently_frozen and lora_params:
+                for p in lora_params:
+                    p.requires_grad = True
             _save_checkpoint(
                 model,
                 optimizer,
@@ -383,6 +469,9 @@ def main(args):
                 best_val_loss=best_val_loss,
                 best_epoch=best_epoch,
             )
+            if lora_currently_frozen and lora_params:
+                for p in lora_params:
+                    p.requires_grad = False
 
         print(f'Epoch {epoch} | Mean Val Loss: {mean_val_loss:.4f} | Best Mean Val Loss: {best_val_loss:.4f} | Best Epoch: {best_epoch}')
 
