@@ -436,6 +436,22 @@ def get_accuracy_web_nlg(path, raw_data_path='dataset/web_nlg/raw_data.json'):
     return metrics['corpus_bleu4']
 
 
+def get_accuracy_vi_kb_qa(path):
+    rows = _read_jsonl(path)
+    if not rows:
+        return 0.0
+    preds = [str(r.get("pred", "")).strip() for r in rows]
+    refs_list = [[str(r.get("label", "")).strip()] for r in rows]
+    rouge_l = compute_multi_ref_rouge_l(preds, refs_list)
+    chrf = compute_multi_ref_chrf(preds, refs_list)
+    print("\n🇻🇳 ==================== VIETNAMESE KG-QA EVALUATION REPORT ====================")
+    print(f"📊 Test Samples : {len(rows)}")
+    print(f"📈 ROUGE-L (F1) : {rouge_l:.2f}")
+    print(f"📈 chrF (β=2)   : {chrf:.2f}")
+    print("=============================================================================\n")
+    return rouge_l
+
+
 eval_funcs = {
     "expla_graphs": get_accuracy_expla_graphs,
     "scene_graphs": get_accuracy_gqa,
@@ -443,4 +459,5 @@ eval_funcs = {
     "webqsp": get_accuracy_webqsp,
     "webqsp_baseline": get_accuracy_webqsp,
     "web_nlg": get_accuracy_web_nlg,
+    "vi_kb_qa": get_accuracy_vi_kb_qa,
 }

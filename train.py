@@ -261,7 +261,11 @@ def main(args):
 
     for epoch in range(start_epoch, args.num_epochs):
         model.train()
-        if (args.llm_frozen == 'True' or lora_currently_frozen) and hasattr(model, 'model'):
+        if (
+            (args.llm_frozen == 'True' or lora_currently_frozen)
+            and hasattr(model, 'model')
+            and not getattr(model.model, 'is_gradient_checkpointing', False)
+        ):
             model.model.eval()
         epoch_loss = 0.0
         valid_train_steps = 0
@@ -349,7 +353,11 @@ def main(args):
                             print(f"    🤖 Pred  : {val_out['pred'][idx_i]}")
                         print("-" * 75 + "\n")
                     model.train()
-                    if (args.llm_frozen == 'True' or lora_currently_frozen) and hasattr(model, 'model'):
+                    if (
+                        (args.llm_frozen == 'True' or lora_currently_frozen)
+                        and hasattr(model, 'model')
+                        and not getattr(model.model, 'is_gradient_checkpointing', False)
+                    ):
                         model.model.eval()
 
             progress_bar.update(1)

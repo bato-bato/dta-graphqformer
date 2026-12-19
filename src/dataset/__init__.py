@@ -4,6 +4,7 @@ from src.dataset.scene_graphs_baseline import SceneGraphsBaselineDataset
 from src.dataset.webqsp import WebQSPDataset
 from src.dataset.webqsp_baseline import WebQSPBaselineDataset
 from src.dataset.web_nlg import WebNLGDataset
+from src.dataset.vi_kb import ViKBQADataset
 
 
 load_dataset = {
@@ -13,4 +14,5 @@ load_dataset = {
     'webqsp': WebQSPDataset,
     'webqsp_baseline': WebQSPBaselineDataset,
     'web_nlg': WebNLGDataset,
+    'vi_kb_qa': ViKBQADataset,
 }

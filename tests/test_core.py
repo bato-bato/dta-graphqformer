@@ -93,6 +93,10 @@ class TestStaticSyntaxAndSecurity(unittest.TestCase):
         ckpt_src = _read(os.path.join("src", "utils", "ckpt.py"))
         self.assertIn("{kd_tag}{ablation_tag}{hint_tag}{desc_tag}{run_tag}", ckpt_src)
 
+        # 5. train.py must never disable gradient checkpointing via model.model.eval()
+        tr_src = _read("train.py")
+        self.assertIn("is_gradient_checkpointing", tr_src)
+
     def test_webnlg_preprocess_clones_y_emb_storage(self):
         p = os.path.join(REPO_ROOT, "src", "dataset", "preprocess", "web_nlg.py")
         with open(p, "r", encoding="utf-8") as f:
@@ -342,6 +346,40 @@ class TestWebNLGEvaluationMetrics(unittest.TestCase):
             )
             self.assertEqual(m["avg_refs_per_sample"], 2.0)
             self.assertAlmostEqual(m["rouge_l"], 100.0, places=3)
+
+    def test_vietnamese_kb_graph_qa_and_eval(self):
+        import importlib.util
+        from src.utils.evaluate import get_accuracy_vi_kb_qa
+
+        vi_kb_path = os.path.join(REPO_ROOT, "src", "dataset", "vi_kb.py")
+        spec = importlib.util.spec_from_file_location("vi_kb_local", vi_kb_path)
+        vi_kb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vi_kb)
+
+        kb_json = os.path.join(REPO_ROOT, "kb_full_export_2026-08-23.json")
+        self.assertTrue(os.path.exists(kb_json))
+        kb = vi_kb.load_vietnamese_kb_graph(kb_json)
+        self.assertGreaterEqual(len(kb["nodes_by_id"]), 230)
+        self.assertGreaterEqual(len(kb["all_triplets"]), 1000)
+
+        samples = vi_kb.generate_vi_kb_qa_pairs(kb, seed=42)
+        self.assertGreaterEqual(len(samples), 1400)
+        for s in samples:
+            self.assertGreaterEqual(len(s["node_texts"]), 1)
+            self.assertGreaterEqual(len(s["edge_texts"]), 1)
+            self.assertLessEqual(len(s["node_texts"]), 18)
+            self.assertLessEqual(len(s["edge_texts"]), 22)
+
+        ret = vi_kb.VietnameseKGRetriever(kb_path=kb_json, use_dense=False)
+        hit = ret.retrieve("Ho Hoan Kiem nam o dau?", topk=3)
+        self.assertEqual(hit["top_hits"][0][0], "Hồ Hoàn Kiếm")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vp = os.path.join(tmpdir, "vi_pred.csv")
+            with open(vp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"id": 0, "pred": "Hồ Tây nằm tại quận Tây Hồ, Hà Nội.", "label": "Hồ Tây nằm tại quận Tây Hồ, Hà Nội."}, ensure_ascii=False) + "\n")
+            score = get_accuracy_vi_kb_qa(vp)
+            self.assertAlmostEqual(score, 100.0, places=3)
 
 
 class TestKnowledgeExtractionFixes(unittest.TestCase):
