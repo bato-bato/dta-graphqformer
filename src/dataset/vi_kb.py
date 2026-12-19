@@ -388,10 +388,11 @@ class VietnameseKGRetriever:
         import torch
         from sentence_transformers import SentenceTransformer
 
+        encode_dev = "cuda" if torch.cuda.is_available() else self.device
         loaded = None
         for mname in (self.embed_model_name, FALLBACK_EMBED_MODEL):
             try:
-                loaded = SentenceTransformer(mname, device=self.device)
+                loaded = SentenceTransformer(mname, device=encode_dev)
                 self.embed_model_name = mname
                 break
             except Exception as e:
@@ -400,7 +401,8 @@ class VietnameseKGRetriever:
             return
 
         self.encoder = loaded
-        self.emb_dim = int(self.encoder.get_sentence_embedding_dimension() or 1024)
+        dim_fn = getattr(self.encoder, "get_embedding_dimension", None) or getattr(self.encoder, "get_sentence_embedding_dimension", None)
+        self.emb_dim = int((dim_fn() if dim_fn else 1024) or 1024)
         is_e5 = "e5" in self.embed_model_name.lower()
         passages = []
         for nid in self.node_ids:
@@ -411,6 +413,10 @@ class VietnameseKGRetriever:
 
         embs = self.encoder.encode(passages, batch_size=64, normalize_embeddings=True, convert_to_tensor=True, show_progress_bar=False)
         self.node_embs = embs.detach().cpu().float()
+        if encode_dev != self.device:
+            self.encoder.to(self.device)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def encode_texts_for_gnn(self, texts, target_dim=1024):
         import torch

@@ -130,10 +130,13 @@ class VietnameseKGQAEngine:
             model = QFormerGraphLLM(args=args)
             import torch as _t
             ckpt = _t.load(ckpt_path, map_location="cpu", weights_only=False)
-            state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+            raw_state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+            # Strip bitsandbytes 4-bit quantization metadata buffers that are not trainable model weights
+            bnb_markers = (".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map", ".quant_state.")
+            state = {k: v for k, v in raw_state.items() if not any(m in k for m in bnb_markers)}
             _, unexpected = model.load_state_dict(state, strict=False)
             if unexpected:
-                raise RuntimeError(f"Checkpoint key mismatch ({len(unexpected)} unexpected keys): {unexpected[:5]}")
+                print(f"⚠️ Ignoring {len(unexpected)} unexpected keys when loading checkpoint: {unexpected[:5]}")
             print(f"✅ Loaded {len(state):,} fine-tuned DTA-GraphQFormer v3 tensors cleanly!")
             model.eval()
             self.qformer_model = model

@@ -91,9 +91,10 @@ def _save_checkpoint(model, optimizer, cur_epoch, args, is_best=False, best_val_
     param_grad_dic = {
         k: v.requires_grad for (k, v) in model.named_parameters()
     }
+    bnb_markers = (".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map", ".quant_state.")
     state_dict = model.state_dict()
     for k in list(state_dict.keys()):
-        if k in param_grad_dic and not param_grad_dic[k]:
+        if (k in param_grad_dic and not param_grad_dic[k]) or any(m in k for m in bnb_markers):
             del state_dict[k]
 
     save_obj = {
